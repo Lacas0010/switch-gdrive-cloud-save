@@ -87,34 +87,37 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
 }
 ```
 
-*Alternativamente, o Client ID e Client Secret podem ser configurados diretamente na tela de Configurações do aplicativo (`[-]` ou `[Y]`).*
+*Também é possível validar a conexão com a API e iniciar o pareamento OAuth 2.0 pelas **Configurações** (`[-]`) ou pelo atalho direto de conta (`[Y]`).*
 
 ### Passo 3: Parear com o Dispositivo
 
 1. Abra o **gdrive-sync** pelo Homebrew Menu.
-2. Na tela principal, selecione **Vincular Conta Google**.
+2. Na tela principal, pressione **(Y)** (ou selecione o banner **Vincular Conta Google** quando não vinculado).
 3. Um código de 8 dígitos será exibido na tela junto com o endereço de ativação.
-4. No celular ou computador, acerte `https://www.google.com/device`, digite o código exibido e autorize o acesso.
+4. No celular ou computador, acesse `https://www.google.com/device`, digite o código exibido e autorize o acesso.
 5. O console detectará a autorização automaticamente e salvará as credenciais no SD.
 
 ---
 
 ## Utilização e Controles
 
-### Tela Principal
+### Tela Principal (Bento Grid & Touchscreen)
 
 | Comando | Ação |
 | :--- | :--- |
-| **D-Pad / Analógico Cima/Baixo** | Navega entre os cards de ação |
+| **D-Pad / Analógico (4 direções)** | Navega pelo Bento Grid (`Backup Completo`, `Restaurar da Nuvem` e vitrine `Gerenciar por Jogo`) |
+| **Tela Sensível ao Toque** | Tocar em qualquer card, botão do rodapé ou lista executa ou seleciona a ação diretamente |
 | **Botão (A)** | Confirma a ação selecionada |
-| **Botão (-)** ou **Botão (Y)** | Abre a tela de Configurações |
+| **Botão (X)** | Abre o modal de Guia & Ajuda |
+| **Botão (Y)** | Abre o fluxo de pareamento da Conta Google (OAuth 2.0) |
+| **Botão (-)** | Abre a tela de Configurações e Diagnóstico do Sistema (resolução, trava RTC e CRC32) |
 | **Botão (+)** | Encerra o aplicativo |
 
 ### Ações de Rotina:
 - **Backup Completo:** Identifica todos os saves do usuário ativo e envia para a nuvem.
-- **Restaurar da Nuvem:** Baixa e atualiza saves locais caso a versão remota seja mais recente.
-- **Gerenciar por Jogo:** Abre a lista detalhada por título com miniaturas e histórico.
-- **Vincular Conta Google:** Inicia o fluxo de pareamento OAuth Device Flow.
+- **Restaurar da Nuvem:** Compara saves do Drive vs. console e restaura por título ou em lote.
+- **Gerenciar por Jogo:** Vitrine com miniaturas `ns:app` e lista detalhada por título com envio individual e histórico.
+- **Vincular Conta Google (`Y`):** Inicia o fluxo de pareamento OAuth Device Flow (`google.com/device`).
 
 ### Tela de Seleção por Jogo
 
