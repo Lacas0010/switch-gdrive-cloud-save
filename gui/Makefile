@@ -18,7 +18,7 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.1.1
+APP_VERSION     := 0.2.0
 
 ARCH            := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 

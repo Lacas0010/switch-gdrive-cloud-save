@@ -4,6 +4,25 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- Redesign completo da interface gráfica seguindo a linguagem visual nativa do Horizon OS (tema escuro `#2D2D2D` / `#242424`, cursor pulsante `#00C3E3` ↔ `#66F0FF`, escala dinâmica 720p Portátil / 1080p Dock e rodapé padronizado alinhado à direita).
+- Home reestruturada em **Bento Grid Assimétrico** com vitrine horizontal de miniaturas reais dos jogos (`ns:app`), perfil ativo via `accountGetProfile`, navegação 2D e banner automático para pareamento quando não vinculado.
+- Tela dedicada de **Restauração Seletiva** comparando data (BRT UTC-3) e tamanho entre Google Drive e Switch, com atualização assíncrona em lote ou jogo a jogo.
+- Suporte completo à tela sensível ao toque (Touchscreen) em todas as telas, cards, listas roláveis, rodapés e modais.
+- Tela de **Configurações** em 2 colunas com gerenciamento de conta Google e bloco de **Diagnóstico do Sistema** (resolução atual, status da trava RTC e verificação CRC32).
+
+### Changed
+- Suporte à descompressão NACP do Horizon OS 19.x/20.x+ (`titles_data_format == 1` via raw DEFLATE) e sanitização UTF-8 com prioridades de idioma.
+- Parser JSON em `listDriveSaves` e `listGameVersions` ajustado para respostas formatadas da Google Drive API v3, e criação/cascata automática de partição `save:/` via `fsCreateSaveDataFileSystem` durante restaurações em perfis sem save prévio.
+- Horários exibidos na interface padronizados para o fuso UTC-3 (BRT).
+
+### Fixed
+- Correções de inicialização do display (`pl:u` com fallback System e contingência bitmap 8x16), socket `libnx` (`socketInitializeDefault()`), debounce do botão `(+)` e cabeçalhos OAuth em `httpGet`.
+
+---
+
 ## [0.1.1] - 2026-11-03
 
 ### Added

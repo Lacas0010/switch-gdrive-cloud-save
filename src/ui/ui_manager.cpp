@@ -408,7 +408,7 @@ namespace UI {
 
         drawDiagRow("Integridade de Dados", "Verificação CRC32 & Rollback transacional", Colors::TEXT_SECONDARY);
         drawDiagRow("Estrutura na Nuvem", "PKZIP + Lockstep (Raiz + Snapshots)", Colors::TEXT_SECONDARY);
-        drawDiagRow("Versão do Software", "v0.1.1", Colors::TEXT_PRIMARY);
+        drawDiagRow("Versão do Software", "v0.2.0", Colors::TEXT_PRIMARY);
 
         static constexpr FooterPrompt kPrompts[] = {
             {"B", "Voltar", 0},

@@ -254,7 +254,7 @@ namespace UI {
         m_display.drawText(titleX, m_display.s(18), kTitle, titleH, Colors::TEXT_PRIMARY);
 
         int titleW = m_display.getFont().measureTextWidth(kTitle, titleH);
-        m_display.drawText(titleX + titleW + m_display.s(12), m_display.s(24), "v0.1.1", m_display.s(14), Colors::TEXT_MUTED);
+        m_display.drawText(titleX + titleW + m_display.s(12), m_display.s(24), "v0.2.0", m_display.s(14), Colors::TEXT_MUTED);
 
         // Indicador discreto de status à direita (sem pílula 720p/1080p)
         bool connected = m_client.isConfigured();
