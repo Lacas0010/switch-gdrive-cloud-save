@@ -38,6 +38,8 @@ namespace UI {
         ~ScreenRestore();
 
         void setPreferredTitleId(u64 titleId) noexcept;
+        void resetFocusAnimation() noexcept { m_focusLerp.reset(); }
+        void triggerPressFlash() noexcept { m_pressFlash.trigger(m_selectedIndex); }
         void refreshAsync();
         void poll();
         void handleInput(u64 kDown);
@@ -63,6 +65,9 @@ namespace UI {
         int m_selectedIndex;
         int m_scrollOffset;
         u64 m_preferredTitleId;
+
+        FocusLerp m_focusLerp;
+        PressFlash m_pressFlash;
 
         std::thread m_fetchThread;
         std::atomic<bool> m_loading;

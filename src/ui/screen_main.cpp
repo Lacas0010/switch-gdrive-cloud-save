@@ -1,4 +1,5 @@
 #include "screen_main.hpp"
+#include "icons.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -80,7 +81,6 @@ namespace UI {
         }
         m_lastBackupTime = latestTs;
 
-        // Pré-aquece cache de miniaturas ns:app para a vitrine da Home
         size_t warmCount = std::min<size_t>(m_detectedGames.size(), 6);
         for (size_t i = 0; i < warmCount; ++i) {
             m_textures.getGameMetadata(m_detectedGames[i].titleId);
@@ -98,6 +98,7 @@ namespace UI {
             } else if (!configured && m_selectedCard != 3) {
                 m_selectedCard = 3;
             }
+            m_focusLerp.reset();
         }
         if (configured && m_selectedCard == 3) {
             m_selectedCard = m_lastTopColumn;
@@ -218,20 +219,24 @@ namespace UI {
 
         if (layout.hasLinkBanner && layout.linkBanner.contains(touch.x, touch.y)) {
             m_selectedCard = 3;
+            m_pressFlash.trigger(3);
             return MainTouchAction::ACTIVATE_CARD;
         }
         if (layout.backupCard.contains(touch.x, touch.y)) {
             m_selectedCard = 0;
             m_lastTopColumn = 0;
+            m_pressFlash.trigger(0);
             return MainTouchAction::ACTIVATE_CARD;
         }
         if (layout.restoreCard.contains(touch.x, touch.y)) {
             m_selectedCard = 1;
             m_lastTopColumn = 1;
+            m_pressFlash.trigger(1);
             return MainTouchAction::ACTIVATE_CARD;
         }
         if (layout.manageCard.contains(touch.x, touch.y)) {
             m_selectedCard = 2;
+            m_pressFlash.trigger(2);
             return MainTouchAction::ACTIVATE_CARD;
         }
 
@@ -256,9 +261,8 @@ namespace UI {
         int titleW = m_display.getFont().measureTextWidth(kTitle, titleH);
         m_display.drawText(titleX + titleW + m_display.s(12), m_display.s(24), Core::kAppVersionTag, m_display.s(14), Colors::TEXT_MUTED);
 
-        // Indicador discreto de status à direita (sem pílula 720p/1080p)
+        // Indicador discreto de status à direita com halo pulsante quando conectado
         bool connected = m_client.isConfigured();
-        u32 dotCol = connected ? Colors::SUCCESS_ICON : Colors::ERROR;
         u32 txtCol = connected ? Colors::SUCCESS_TEXT : Colors::ERROR;
         std::string_view statusLbl = connected ? "Conectado" : "Desconectado";
 
@@ -267,9 +271,9 @@ namespace UI {
         int dotR = m_display.s(5);
         int rightEdge = dispW - m_display.s(36);
         int textX = rightEdge - statusW;
-        int dotX = textX - m_display.s(12) - dotR;
+        int dotX = textX - m_display.s(14) - dotR;
 
-        m_display.fillCircle(dotX, m_display.s(32), dotR, dotCol);
+        m_display.drawPulsingStatusDot(dotX, m_display.s(32), dotR, connected);
         m_display.drawText(textX, m_display.s(22), statusLbl, statusH, txtCol);
 
         // Divisor sutil 1px
@@ -295,21 +299,41 @@ namespace UI {
         m_display.drawText(panelX + padX, curY, "Resumo da Conta", m_display.s(18), Colors::TEXT_PRIMARY);
         curY += m_display.s(32);
         m_display.drawRect(panelX + padX, curY, innerW, m_display.sMin1(1), Colors::DIVIDER);
-        curY += m_display.s(20);
+        curY += m_display.s(18);
 
-        auto drawField = [&](std::string_view label, std::string_view value, u32 valColor) {
-            m_display.drawText(panelX + padX, curY, label, m_display.s(13), Colors::TEXT_MUTED);
+        // 1. Perfil Ativo com badge circular UserAvatar
+        int avatarR = m_display.s(16);
+        int avatarCx = panelX + padX + avatarR;
+        int avatarCy = curY + m_display.s(22);
+        m_display.drawAACircle(static_cast<float>(avatarCx), static_cast<float>(avatarCy), static_cast<float>(avatarR), Colors::CARD_IDLE);
+        m_display.drawAARing(static_cast<float>(avatarCx), static_cast<float>(avatarCy), static_cast<float>(avatarR), static_cast<float>(m_display.sMin1(1)), Colors::DIVIDER);
+        Icons::drawUserAvatar(m_display, avatarCx, avatarCy, m_display.s(18), Colors::CYAN_BASE);
+
+        int profTextX = panelX + padX + avatarR * 2 + m_display.s(12);
+        int profMaxW = panelX + panelW - padX - profTextX;
+        m_display.drawText(profTextX, curY + m_display.s(2), "Perfil Ativo", m_display.s(13), Colors::TEXT_MUTED);
+        m_display.drawTextTruncated(profTextX, curY + m_display.s(21), m_profileLabel, m_display.s(17), profMaxW, Colors::TEXT_PRIMARY);
+        curY += m_display.s(64);
+
+        int microSize = m_display.s(14);
+        int labelIndent = m_display.s(22);
+        auto drawMetaField = [&](auto&& drawIconFn, std::string_view label, std::string_view value, u32 iconColor, u32 valColor) {
+            drawIconFn(m_display, panelX + padX + microSize / 2, curY + m_display.s(8), microSize, iconColor);
+            m_display.drawText(panelX + padX + labelIndent, curY, label, m_display.s(13), Colors::TEXT_MUTED);
             curY += m_display.s(20);
             m_display.drawTextTruncated(panelX + padX, curY, value, m_display.s(17), innerW, valColor);
             curY += m_display.s(46);
         };
 
-        // 1. Perfil Ativo
-        drawField("Perfil Ativo", m_profileLabel, Colors::TEXT_PRIMARY);
-
         // 2. Pasta no Drive
         const std::string& folder = m_client.getFolderName();
-        drawField("Pasta no Drive", folder.empty() ? "Switch Saves" : folder, Colors::CYAN_BASE);
+        drawMetaField(
+            [](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawFolder(d, cx, cy, sz, col); },
+            "Pasta no Drive",
+            folder.empty() ? "Switch Saves" : folder,
+            Colors::CYAN_BASE,
+            Colors::CYAN_BASE
+        );
 
         // 3. Status da Sincronia
         bool configured = m_client.isConfigured();
@@ -322,11 +346,23 @@ namespace UI {
             syncStateText = "Pronto para sincronizar";
             syncStateCol = Colors::SUCCESS_TEXT;
         }
-        drawField("Status da Sincronia", syncStateText, syncStateCol);
+        drawMetaField(
+            [](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawCloudCheck(d, cx, cy, sz, col); },
+            "Status da Sincronia",
+            syncStateText,
+            syncStateCol,
+            syncStateCol
+        );
 
         // 4. Último Backup
         std::string backupStr = Utils::TimeUtil::formatUtcDateTime(m_lastBackupTime);
-        drawField("Último Backup", backupStr, Colors::TEXT_SECONDARY);
+        drawMetaField(
+            [](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawClock(d, cx, cy, sz, col); },
+            "Último Backup",
+            backupStr,
+            Colors::TEXT_MUTED,
+            Colors::TEXT_SECONDARY
+        );
 
         // 5. Jogos Detectados
         char countBuf[48];
@@ -335,7 +371,13 @@ namespace UI {
         } else {
             std::snprintf(countBuf, sizeof(countBuf), "%zu títulos", m_detectedGames.size());
         }
-        drawField("Jogos Detectados", countBuf, Colors::TEXT_PRIMARY);
+        drawMetaField(
+            [](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawGamepad(d, cx, cy, sz, col, Colors::PANEL_BG); },
+            "Jogos Detectados",
+            countBuf,
+            Colors::TEXT_MUTED,
+            Colors::TEXT_PRIMARY
+        );
 
         // Rodapé interno discreto
         int hintDivY = panelY + panelH - m_display.s(44);
@@ -360,23 +402,49 @@ namespace UI {
         bool focused
     ) {
         int radius = m_display.s(10);
-        u32 bg = focused ? Colors::CARD_FOCUS : (dimmed ? Colors::CARD_DIMMED : Colors::CARD_IDLE);
-        m_display.drawRoundedRect(bounds.x, bounds.y, bounds.w, bounds.h, radius, bg);
-        m_display.drawRoundedRectOutline(bounds.x, bounds.y, bounds.w, bounds.h, radius, m_display.sMin1(1), Colors::DIVIDER);
+        m_display.drawElevatedSurface(
+            bounds.x, bounds.y, bounds.w, bounds.h,
+            radius, focused, dimmed, m_pressFlash.alphaFor(cardId)
+        );
+
+        u32 accentCol = dimmed ? Colors::TEXT_MUTED : (cardId == 0 ? Colors::ACTION_CLOUD : Colors::SUCCESS_ICON);
+
+        // Marca d'água geométrica discreta (5.5% opacidade) recortada no interior do card
+        {
+            Display::ScopedRoundedClip clip(m_display, bounds, radius);
+            int wmSize = m_display.s(132);
+            int wmCx = bounds.x + bounds.w - m_display.s(36);
+            int wmCy = bounds.y + bounds.h - m_display.s(26);
+            u32 wmColor = withAlpha(accentCol, 14);
+            if (cardId == 0) {
+                Icons::drawCloudUpload(m_display, wmCx, wmCy, wmSize, wmColor);
+            } else {
+                Icons::drawCloudDownload(m_display, wmCx, wmCy, wmSize, wmColor);
+            }
+        }
 
         int padX = m_display.s(22);
         int padY = m_display.s(20);
         int iconBox = m_display.s(48);
+        int iconBoxR = m_display.s(10);
         int iconCx = bounds.x + padX + iconBox / 2;
         int iconCy = bounds.y + padY + iconBox / 2;
 
-        m_display.drawRoundedRect(bounds.x + padX, bounds.y + padY, iconBox, iconBox, m_display.s(10), Colors::PANEL_BG);
+        m_display.drawRoundedRect(bounds.x + padX, bounds.y + padY, iconBox, iconBox, iconBoxR, Colors::PANEL_BG);
+        m_display.drawAARoundedBoxOutline(
+            static_cast<float>(bounds.x + padX),
+            static_cast<float>(bounds.y + padY),
+            static_cast<float>(iconBox),
+            static_cast<float>(iconBox),
+            static_cast<float>(iconBoxR),
+            static_cast<float>(m_display.sMin1(1)),
+            withAlpha(accentCol, dimmed ? 48 : 96)
+        );
 
-        u32 cloudColor = dimmed ? Colors::TEXT_MUTED : (cardId == 0 ? Colors::ACTION_CLOUD : Colors::SUCCESS_ICON);
         if (cardId == 0) {
-            m_display.drawCloudUploadIcon(iconCx, iconCy, m_display.s(28), cloudColor);
+            Icons::drawCloudUpload(m_display, iconCx, iconCy, m_display.s(28), accentCol, Colors::PANEL_BG);
         } else {
-            m_display.drawCloudDownloadIcon(iconCx, iconCy, m_display.s(28), cloudColor);
+            Icons::drawCloudDownload(m_display, iconCx, iconCy, m_display.s(28), accentCol, Colors::PANEL_BG);
         }
 
         int textW = bounds.w - 2 * padX;
@@ -394,19 +462,18 @@ namespace UI {
 
         if (dimmed) {
             int warnY = bounds.y + bounds.h - m_display.s(30);
-            m_display.drawTextTruncated(bounds.x + padX, warnY, "Requer conta vinculada", m_display.s(13), textW, Colors::WARNING);
-        }
-
-        if (focused) {
-            m_display.drawFocusBorder(bounds.x, bounds.y, bounds.w, bounds.h, radius);
+            int wIconSz = m_display.s(14);
+            Icons::drawWarningTriangle(m_display, bounds.x + padX + wIconSz / 2, warnY + m_display.s(8), wIconSz, Colors::WARNING);
+            m_display.drawTextTruncated(bounds.x + padX + m_display.s(20), warnY, "Requer conta vinculada", m_display.s(13), textW - m_display.s(20), Colors::WARNING);
         }
     }
 
     void ScreenMain::renderShowcaseCard(const Rect& bounds, bool configured, bool focused) {
         int radius = m_display.s(10);
-        u32 bg = focused ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
-        m_display.drawRoundedRect(bounds.x, bounds.y, bounds.w, bounds.h, radius, bg);
-        m_display.drawRoundedRectOutline(bounds.x, bounds.y, bounds.w, bounds.h, radius, m_display.sMin1(1), Colors::DIVIDER);
+        m_display.drawElevatedSurface(
+            bounds.x, bounds.y, bounds.w, bounds.h,
+            radius, focused, false, m_pressFlash.alphaFor(2)
+        );
 
         int padX = m_display.s(24);
         int titleY = bounds.y + m_display.s(20);
@@ -420,9 +487,14 @@ namespace UI {
         }
         int countH = m_display.s(15);
         int countW = m_display.getFont().measureTextWidth(countLabel, countH);
+        int gpSize = m_display.s(16);
+        int gpGap = m_display.s(8);
+        int rightBlockW = gpSize + gpGap + countW;
 
-        m_display.drawTextTruncated(bounds.x + padX, titleY, "Gerenciar por Jogo", m_display.s(22), innerW - countW - m_display.s(16), Colors::TEXT_PRIMARY);
-        m_display.drawText(bounds.x + bounds.w - padX - countW, titleY + m_display.s(5), countLabel, countH, Colors::TEXT_MUTED);
+        m_display.drawTextTruncated(bounds.x + padX, titleY, "Gerenciar por Jogo", m_display.s(22), innerW - rightBlockW - m_display.s(16), Colors::TEXT_PRIMARY);
+        int countTextX = bounds.x + bounds.w - padX - countW;
+        Icons::drawGamepad(m_display, countTextX - gpGap - gpSize / 2, titleY + m_display.s(13), gpSize, Colors::TEXT_MUTED, focused ? Colors::CARD_FOCUS : Colors::CARD_IDLE);
+        m_display.drawText(countTextX, titleY + m_display.s(5), countLabel, countH, Colors::TEXT_MUTED);
 
         int subY = titleY + m_display.s(29);
         m_display.drawTextTruncated(
@@ -474,7 +546,7 @@ namespace UI {
                     );
                 } else {
                     m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::PANEL_BG);
-                    m_display.drawGamepadIcon(curX + thumbSize / 2, stripY + thumbSize / 2, (thumbSize * 45) / 100, Colors::TEXT_SECONDARY);
+                    Icons::drawGamepad(m_display, curX + thumbSize / 2, stripY + thumbSize / 2, (thumbSize * 50) / 100, Colors::TEXT_SECONDARY, Colors::PANEL_BG);
                 }
                 m_display.drawRoundedRectOutline(curX, stripY, thumbSize, thumbSize, thumbRadius, m_display.sMin1(1), Colors::DIVIDER);
                 curX += thumbSize + thumbGap;
@@ -485,23 +557,28 @@ namespace UI {
                 char moreBuf[16];
                 std::snprintf(moreBuf, sizeof(moreBuf), "+%zu", remaining);
 
-                m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::PANEL_BG);
-                m_display.drawRoundedRectOutline(curX, stripY, thumbSize, thumbSize, thumbRadius, m_display.sMin1(1), Colors::DIVIDER);
+                m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::CARD_DIMMED);
+                m_display.drawRoundedRectOutline(curX, stripY, thumbSize, thumbSize, thumbRadius, m_display.sMin1(1), withAlpha(Colors::CYAN_BASE, 90));
 
                 int moreH = m_display.s(20);
                 int moreW = m_display.getFont().measureTextWidth(moreBuf, moreH);
+                int subH = m_display.s(11);
+                int subW = m_display.getFont().measureTextWidth("mais", subH);
                 m_display.drawText(
                     curX + (thumbSize - moreW) / 2,
-                    stripY + (thumbSize - moreH) / 2,
+                    stripY + (thumbSize / 2) - moreH + m_display.s(4),
                     moreBuf,
                     moreH,
-                    Colors::TEXT_SECONDARY
+                    Colors::CYAN_BASE
+                );
+                m_display.drawText(
+                    curX + (thumbSize - subW) / 2,
+                    stripY + (thumbSize / 2) + m_display.s(6),
+                    "mais",
+                    subH,
+                    Colors::TEXT_MUTED
                 );
             }
-        }
-
-        if (focused) {
-            m_display.drawFocusBorder(bounds.x, bounds.y, bounds.w, bounds.h, radius);
         }
     }
 
@@ -512,34 +589,42 @@ namespace UI {
         if (layout.hasLinkBanner) {
             bool bannerFocused = (m_selectedCard == 3);
             int radius = m_display.s(10);
-            u32 bg = bannerFocused ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
-            m_display.drawRoundedRect(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius, bg);
-            m_display.drawRoundedRectOutline(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius, m_display.sMin1(1), Colors::DIVIDER);
+            m_display.drawElevatedSurface(
+                layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h,
+                radius, bannerFocused, false, m_pressFlash.alphaFor(3)
+            );
 
             int padX = m_display.s(22);
             int iconBox = m_display.s(54);
             int iconX = layout.linkBanner.x + padX;
             int iconY = layout.linkBanner.y + (layout.linkBanner.h - iconBox) / 2;
             m_display.drawRoundedRect(iconX, iconY, iconBox, iconBox, m_display.s(10), Colors::PANEL_BG);
-            m_display.drawGoogleDriveIcon(iconX + iconBox / 2, iconY + iconBox / 2, m_display.s(26));
+            m_display.drawAARoundedBoxOutline(
+                static_cast<float>(iconX), static_cast<float>(iconY),
+                static_cast<float>(iconBox), static_cast<float>(iconBox),
+                static_cast<float>(m_display.s(10)), static_cast<float>(m_display.sMin1(1)),
+                withAlpha(Colors::CYAN_BASE, 96)
+            );
+            Icons::drawGoogleDrive(m_display, iconX + iconBox / 2, iconY + iconBox / 2, m_display.s(28));
 
-            int pillW = m_display.s(112);
-            int pillH = m_display.s(36);
+            int pillW = m_display.s(126);
+            int pillH = m_display.s(38);
             int pillX = layout.linkBanner.x + layout.linkBanner.w - padX - pillW;
             int pillY = layout.linkBanner.y + (layout.linkBanner.h - pillH) / 2;
             m_display.drawRoundedRect(pillX, pillY, pillW, pillH, m_display.s(8), bannerFocused ? Colors::CYAN_BASE : Colors::PANEL_BG);
             int pH = m_display.s(15);
             int pW = m_display.getFont().measureTextWidth("Vincular", pH);
-            m_display.drawText(pillX + (pillW - pW) / 2, pillY + (pillH - pH) / 2 - m_display.sMin1(1), "Vincular", pH, bannerFocused ? Colors::TEXT_DARK : Colors::CYAN_BASE);
+            int chevSz = m_display.s(14);
+            int totW = pW + m_display.s(6) + chevSz;
+            int lblX = pillX + (pillW - totW) / 2;
+            u32 pillFg = bannerFocused ? Colors::TEXT_DARK : Colors::CYAN_BASE;
+            m_display.drawText(lblX, pillY + (pillH - pH) / 2 - m_display.sMin1(1), "Vincular", pH, pillFg);
+            Icons::drawChevronRight(m_display, lblX + pW + m_display.s(6) + chevSz / 2, pillY + pillH / 2, chevSz, pillFg);
 
             int textX = iconX + iconBox + m_display.s(18);
             int textW = pillX - textX - m_display.s(16);
             m_display.drawTextTruncated(textX, layout.linkBanner.y + m_display.s(28), "Vincular Conta Google", m_display.s(22), textW, Colors::TEXT_PRIMARY);
             m_display.drawTextTruncated(textX, layout.linkBanner.y + m_display.s(62), "Autenticar via código em google.com/device", m_display.s(15), textW, Colors::TEXT_SECONDARY);
-
-            if (bannerFocused) {
-                m_display.drawFocusBorder(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius);
-            }
         }
 
         renderActionCard(
@@ -563,6 +648,15 @@ namespace UI {
         );
 
         renderShowcaseCard(layout.manageCard, configured, m_selectedCard == 2);
+
+        // Cursor deslizante interpolado sobre o card focado
+        Rect targetRect = layout.backupCard;
+        if (m_selectedCard == 1) targetRect = layout.restoreCard;
+        else if (m_selectedCard == 2) targetRect = layout.manageCard;
+        else if (m_selectedCard == 3 && layout.hasLinkBanner) targetRect = layout.linkBanner;
+
+        Rect focusRect = m_focusLerp.update(targetRect);
+        m_display.drawFocusBorder(focusRect.x, focusRect.y, focusRect.w, focusRect.h, m_display.s(10));
     }
 
     void ScreenMain::renderFooter() {
@@ -584,6 +678,7 @@ namespace UI {
         renderLeftStatus();
         renderRightBento();
         renderFooter();
+        m_pressFlash.tick();
     }
 
 } // namespace UI

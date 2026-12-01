@@ -18,7 +18,7 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.2.1
+APP_VERSION     := 0.2.2
 
 ARCH            := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -54,6 +54,7 @@ CPPFILES        := ../src/main.cpp \
                    ../src/storage/save_manager.cpp \
                    ../src/storage/zip_util.cpp \
                    ../src/ui/font_renderer.cpp \
+                   ../src/ui/icons.cpp \
                    ../src/ui/texture_cache.cpp \
                    ../src/ui/screen_main.cpp \
                    ../src/ui/screen_select.cpp \
@@ -137,6 +138,10 @@ zip_util.o: $(TOPDIR)/../src/storage/zip_util.cpp
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
 font_renderer.o: $(TOPDIR)/../src/ui/font_renderer.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+icons.o: $(TOPDIR)/../src/ui/icons.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 

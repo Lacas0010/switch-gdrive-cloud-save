@@ -4,6 +4,19 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.2.2] - 2026-12-01
+
+### Added
+- **Biblioteca de Ícones Vetoriais Procedurais (`UI::Icons`):** 23 ícones escaláveis em grade virtual 24×24 desenhados proceduralmente em software com anti-aliasing SDF (zero assets externos ou RomFS), cobrindo nuvem, rede, navegação, controles, status/segurança e entidades de diagnóstico.
+- **Micro-Animações Nativas a 60 FPS:** Interpolação suave do cursor pulsante (`FocusLerp`), feedback visual de seleção/toque (`PressFlash`), halo pulsante no indicador de status conectado e efeito shimmer nas barras de progresso.
+- **Pílulas Comparativas & Marcas d'Água:** Pílulas de comparação em *Restaurar da Nuvem* (`Novo no console`, `Nuvem mais nova`, `Local mais recente`, `Sincronizado`) e marcas d'água recortadas (`ScopedRoundedClip`) nos cards principais da Home.
+
+### Changed
+- **Polimento Visual Horizon OS Native:** Substituição integral de indicadores ASCII/placeholder (`^`, `v`, `->`, `•`) por ícones vetoriais em todas as telas e modais (Home, Configurações, Gerenciar por Jogo, Restaurar da Nuvem, OAuth, Guia & Ajuda, Resumo Pós-Operação e Auto-Updater).
+- **Previews Atualizadas:** Regeneração completa de todas as capturas em `previews/` e `screenshot.jpg` na resolução nativa de 1280×720.
+
+---
+
 ## [0.2.1] - 2026-12-01
 
 ### Added

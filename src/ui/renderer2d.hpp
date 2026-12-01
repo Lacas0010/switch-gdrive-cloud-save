@@ -2,11 +2,11 @@
 #include "../common.hpp"
 #include "font_renderer.hpp"
 #include "../utils/log.hpp"
-#include <cstring>
-#include <cmath>
-#include <string_view>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <string_view>
 
 namespace UI {
 
@@ -17,6 +17,10 @@ namespace UI {
                (static_cast<u32>(a) << 24);
     }
 
+    inline constexpr u32 withAlpha(u32 color, u8 alpha) noexcept {
+        return (color & 0x00FFFFFFU) | (static_cast<u32>(alpha) << 24);
+    }
+
     namespace Colors {
         // Paleta Horizon OS Dark Nativo
         constexpr u32 CANVAS_BG       = RGBA(0x2D, 0x2D, 0x2D);
@@ -24,6 +28,7 @@ namespace UI {
         constexpr u32 CARD_IDLE       = RGBA(0x38, 0x38, 0x38);
         constexpr u32 CARD_FOCUS      = RGBA(0x40, 0x40, 0x40);
         constexpr u32 CARD_DIMMED     = RGBA(0x31, 0x31, 0x31);
+        constexpr u32 CARD_HIGHLIGHT  = RGBA(0xFF, 0xFF, 0xFF, 26);
         constexpr u32 MODAL_BG        = RGBA(0x33, 0x33, 0x33);
         constexpr u32 MODAL_BACKDROP  = RGBA(0x00, 0x00, 0x00, 166);
         constexpr u32 DIVIDER         = RGBA(0x4A, 0x4A, 0x4A);
@@ -44,6 +49,7 @@ namespace UI {
         constexpr u32 WARNING         = RGBA(0xF5, 0xB7, 0x00);
         constexpr u32 ERROR           = RGBA(0xE5, 0x48, 0x4D);
         constexpr u32 ACTION_CLOUD    = RGBA(0x3B, 0x9E, 0xFF);
+        constexpr u32 PURPLE_SOFT     = RGBA(0xA7, 0x8B, 0xFA);
         constexpr u32 BADGE_BG        = RGBA(0xF0, 0xF0, 0xF0);
 
         constexpr u32 DRIVE_YELLOW    = WARNING;
@@ -79,8 +85,99 @@ namespace UI {
         int actionId = -1;
     };
 
+    struct FocusLerp {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool initialized = false;
+
+        void reset() noexcept {
+            initialized = false;
+        }
+
+        void snap(const Rect& target) noexcept {
+            x = static_cast<float>(target.x);
+            y = static_cast<float>(target.y);
+            w = static_cast<float>(target.w);
+            h = static_cast<float>(target.h);
+            initialized = true;
+        }
+
+        Rect update(const Rect& target) noexcept {
+            if (!initialized || target.w <= 0 || target.h <= 0) {
+                snap(target);
+                return target;
+            }
+            // Interpolação exponencial (~75ms em 60 FPS)
+            constexpr float kAlpha = 0.34f;
+            x += (static_cast<float>(target.x) - x) * kAlpha;
+            y += (static_cast<float>(target.y) - y) * kAlpha;
+            w += (static_cast<float>(target.w) - w) * kAlpha;
+            h += (static_cast<float>(target.h) - h) * kAlpha;
+            return Rect{
+                static_cast<int>(std::lround(x)),
+                static_cast<int>(std::lround(y)),
+                static_cast<int>(std::lround(w)),
+                static_cast<int>(std::lround(h))
+            };
+        }
+    };
+
+    struct PressFlash {
+        int targetId = -1;
+        int framesLeft = 0;
+
+        void trigger(int id) noexcept {
+            targetId = id;
+            framesLeft = 3;
+        }
+
+        void tick() noexcept {
+            if (framesLeft > 0) {
+                --framesLeft;
+            }
+            if (framesLeft == 0) {
+                targetId = -1;
+            }
+        }
+
+        u8 alphaFor(int id) const noexcept {
+            if (id != targetId || framesLeft <= 0) return 0;
+            return static_cast<u8>(framesLeft * 16);
+        }
+    };
+
     class Display {
     public:
+        class ScopedRoundedClip {
+        public:
+            ScopedRoundedClip(Display& display, const Rect& bounds, int radius) noexcept
+                : m_display(display),
+                  m_prevHasClip(display.m_hasClip),
+                  m_prevRect(display.m_clipRect),
+                  m_prevRadius(display.m_clipRadius) {
+                m_display.setRoundedClip(bounds, radius);
+            }
+
+            ~ScopedRoundedClip() {
+                if (m_prevHasClip) {
+                    m_display.setRoundedClip(m_prevRect, m_prevRadius);
+                } else {
+                    m_display.clearClip();
+                }
+            }
+
+            ScopedRoundedClip(const ScopedRoundedClip&) = delete;
+            ScopedRoundedClip& operator=(const ScopedRoundedClip&) = delete;
+
+        private:
+            Display& m_display;
+            bool m_prevHasClip;
+            Rect m_prevRect;
+            int m_prevRadius;
+        };
+
         Display()
             : m_initialized(false),
               m_width(1280),
@@ -88,7 +185,10 @@ namespace UI {
               m_stride(1280),
               m_framebuffer(nullptr),
               m_isDocked(false),
-              m_frameCounter(0) {}
+              m_frameCounter(0),
+              m_hasClip(false),
+              m_clipRect{},
+              m_clipRadius(0) {}
 
         ~Display() {
             cleanup();
@@ -162,6 +262,7 @@ namespace UI {
         u32 getHeight() const noexcept { return m_height; }
         bool isDocked() const noexcept { return m_isDocked; }
         float getScale() const noexcept { return static_cast<float>(m_height) / 720.0f; }
+        u64 getFrameCounter() const noexcept { return m_frameCounter; }
 
         int s(int px720) const noexcept {
             return static_cast<int>(std::lround(static_cast<float>(px720) * getScale()));
@@ -181,8 +282,21 @@ namespace UI {
 
         FontRenderer& getFont() noexcept { return m_font; }
 
+        void setRoundedClip(const Rect& bounds, int radius) noexcept {
+            m_hasClip = true;
+            m_clipRect = bounds;
+            m_clipRadius = std::clamp(radius, 0, std::min(std::max(0, bounds.w / 2), std::max(0, bounds.h / 2)));
+        }
+
+        void clearClip() noexcept {
+            m_hasClip = false;
+            m_clipRect = Rect{};
+            m_clipRadius = 0;
+        }
+
         void startFrame() {
             ++m_frameCounter;
+            clearClip();
 #ifdef __SWITCH__
             updateResolutionMode();
             m_framebuffer = reinterpret_cast<u32*>(framebufferBegin(&m_fb, &m_stride));
@@ -196,6 +310,7 @@ namespace UI {
         }
 
         void endFrame() {
+            clearClip();
 #ifdef __SWITCH__
             if (m_framebuffer) {
                 framebufferEnd(&m_fb);
@@ -206,19 +321,47 @@ namespace UI {
 
         inline void setPixel(int x, int y, u32 color) noexcept {
             if (!m_framebuffer || x < 0 || x >= static_cast<int>(m_width) || y < 0 || y >= static_cast<int>(m_height)) return;
-            u32 a = (color >> 24) & 0xFF;
-            if (a == 0) return;
+            if (m_hasClip) {
+                int right = m_clipRect.x + m_clipRect.w;
+                int bot = m_clipRect.y + m_clipRect.h;
+                if (x < m_clipRect.x || x >= right || y < m_clipRect.y || y >= bot) return;
+                if (m_clipRadius > 0) {
+                    bool inLeft = (x < m_clipRect.x + m_clipRadius);
+                    bool inRight = (x >= right - m_clipRadius);
+                    if (inLeft || inRight) {
+                        bool inTop = (y < m_clipRect.y + m_clipRadius);
+                        bool inBot = (y >= bot - m_clipRadius);
+                        if (inTop || inBot) {
+                            int cx = inLeft ? (m_clipRect.x + m_clipRadius - x) : (x - (right - m_clipRadius) + 1);
+                            int cy = inTop ? (m_clipRect.y + m_clipRadius - y) : (y - (bot - m_clipRadius) + 1);
+                            if (cx * cx + cy * cy > m_clipRadius * m_clipRadius) return;
+                        }
+                    }
+                }
+            }
+
+            u32 a = (color >> 24) & 0xFFU;
+            if (a == 0U) return;
 
             u32* dst = &m_framebuffer[static_cast<size_t>(y) * m_stride + static_cast<size_t>(x)];
-            if (a == 255) {
+            if (a == 255U) {
                 *dst = color;
                 return;
             }
 
             u32 dstColor = *dst;
-            u32 rb = (color & 0x00FF00FF) * a + (dstColor & 0x00FF00FF) * (255 - a);
-            u32 g  = (color & 0x0000FF00) * a + (dstColor & 0x0000FF00) * (255 - a);
-            *dst = ((rb >> 8) & 0x00FF00FF) | ((g >> 8) & 0x0000FF00) | 0xFF000000;
+            u32 rb = (color & 0x00FF00FFU) * a + (dstColor & 0x00FF00FFU) * (255U - a);
+            u32 g  = (color & 0x0000FF00U) * a + (dstColor & 0x0000FF00U) * (255U - a);
+            *dst = ((rb >> 8) & 0x00FF00FFU) | ((g >> 8) & 0x0000FF00U) | 0xFF000000U;
+        }
+
+        inline void plotCoverage(int x, int y, u32 color, float cov) noexcept {
+            if (cov <= 0.0f) return;
+            float clamped = std::min(1.0f, cov);
+            u32 baseA = (color >> 24) & 0xFFU;
+            u32 outA = static_cast<u32>(std::lround(static_cast<float>(baseA) * clamped));
+            if (outA == 0U) return;
+            setPixel(x, y, (color & 0x00FFFFFFU) | (outA << 24));
         }
 
         void drawRect(int x, int y, int w, int h, u32 color) {
@@ -227,12 +370,18 @@ namespace UI {
             int y1 = std::max(0, y);
             int x2 = std::min(static_cast<int>(m_width), x + w);
             int y2 = std::min(static_cast<int>(m_height), y + h);
+            if (m_hasClip) {
+                x1 = std::max(x1, m_clipRect.x);
+                y1 = std::max(y1, m_clipRect.y);
+                x2 = std::min(x2, m_clipRect.x + m_clipRect.w);
+                y2 = std::min(y2, m_clipRect.y + m_clipRect.h);
+            }
             if (x1 >= x2 || y1 >= y2) return;
 
-            u32 a = (color >> 24) & 0xFF;
-            if (a == 0) return;
+            u32 a = (color >> 24) & 0xFFU;
+            if (a == 0U) return;
 
-            if (a == 255) {
+            if (a == 255U && (!m_hasClip || m_clipRadius == 0)) {
                 size_t span = static_cast<size_t>(x2 - x1);
                 for (int cy = y1; cy < y2; ++cy) {
                     u32* row = &m_framebuffer[static_cast<size_t>(cy) * m_stride + static_cast<size_t>(x1)];
@@ -290,9 +439,300 @@ namespace UI {
             drawCornerRing(x + w - r - 1, y + h - r - 1, r, innerR, 8, color);
         }
 
+        // Primitivas SDF anti-aliased (zero alocações dinâmicas)
+        void drawAACircle(float cx, float cy, float radius, u32 color) noexcept {
+            if (!m_framebuffer || radius <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            int x1 = std::max(0, static_cast<int>(std::floor(cx - radius - 1.5f)));
+            int y1 = std::max(0, static_cast<int>(std::floor(cy - radius - 1.5f)));
+            int x2 = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(cx + radius + 1.5f)));
+            int y2 = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(cy + radius + 1.5f)));
+
+            for (int py = y1; py <= y2; ++py) {
+                float dy = (static_cast<float>(py) + 0.5f) - cy;
+                for (int px = x1; px <= x2; ++px) {
+                    float dx = (static_cast<float>(px) + 0.5f) - cx;
+                    float dist = std::sqrt(dx * dx + dy * dy) - radius;
+                    float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAARing(float cx, float cy, float radius, float thickness, u32 color) noexcept {
+            if (!m_framebuffer || radius <= 0.0f || thickness <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            float ht = thickness * 0.5f;
+            float outer = radius + ht + 1.5f;
+            int x1 = std::max(0, static_cast<int>(std::floor(cx - outer)));
+            int y1 = std::max(0, static_cast<int>(std::floor(cy - outer)));
+            int x2 = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(cx + outer)));
+            int y2 = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(cy + outer)));
+
+            for (int py = y1; py <= y2; ++py) {
+                float dy = (static_cast<float>(py) + 0.5f) - cy;
+                for (int px = x1; px <= x2; ++px) {
+                    float dx = (static_cast<float>(px) + 0.5f) - cx;
+                    float r = std::sqrt(dx * dx + dy * dy);
+                    float d = std::abs(r - radius) - ht;
+                    float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAAArc(
+            float cx,
+            float cy,
+            float radius,
+            float thickness,
+            float startRad,
+            float endRad,
+            u32 color
+        ) noexcept {
+            if (!m_framebuffer || radius <= 0.0f || thickness <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kTwoPi = 2.0f * kPi;
+
+            float ht = thickness * 0.5f;
+            float outer = radius + ht + 1.5f;
+            int x1 = std::max(0, static_cast<int>(std::floor(cx - outer)));
+            int y1 = std::max(0, static_cast<int>(std::floor(cy - outer)));
+            int x2 = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(cx + outer)));
+            int y2 = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(cy + outer)));
+
+            float midRad = (startRad + endRad) * 0.5f;
+            float halfSpan = std::abs(endRad - startRad) * 0.5f;
+            float sx0 = cx + radius * std::cos(startRad);
+            float sy0 = cy + radius * std::sin(startRad);
+            float sx1 = cx + radius * std::cos(endRad);
+            float sy1 = cy + radius * std::sin(endRad);
+
+            for (int py = y1; py <= y2; ++py) {
+                float dy = (static_cast<float>(py) + 0.5f) - cy;
+                for (int px = x1; px <= x2; ++px) {
+                    float dx = (static_cast<float>(px) + 0.5f) - cx;
+                    float ang = std::atan2(dy, dx);
+                    float rel = std::fmod(ang - midRad + kPi, kTwoPi);
+                    if (rel < 0.0f) rel += kTwoPi;
+                    rel -= kPi;
+
+                    float d = 0.0f;
+                    if (std::abs(rel) <= halfSpan) {
+                        float r = std::sqrt(dx * dx + dy * dy);
+                        d = std::abs(r - radius) - ht;
+                    } else {
+                        float pxF = static_cast<float>(px) + 0.5f;
+                        float pyF = static_cast<float>(py) + 0.5f;
+                        float d0 = std::sqrt((pxF - sx0) * (pxF - sx0) + (pyF - sy0) * (pyF - sy0));
+                        float d1 = std::sqrt((pxF - sx1) * (pxF - sx1) + (pyF - sy1) * (pyF - sy1));
+                        d = std::min(d0, d1) - ht;
+                    }
+                    float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAACapsule(float x0, float y0, float x1, float y1, float halfThick, u32 color) noexcept {
+            if (!m_framebuffer || halfThick <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            float pad = halfThick + 1.5f;
+            int minX = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - pad)));
+            int minY = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - pad)));
+            int maxX = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(std::max(x0, x1) + pad)));
+            int maxY = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(std::max(y0, y1) + pad)));
+
+            float segDx = x1 - x0;
+            float segDy = y1 - y0;
+            float len2 = segDx * segDx + segDy * segDy;
+
+            for (int py = minY; py <= maxY; ++py) {
+                float pxf = 0.0f;
+                float pyf = static_cast<float>(py) + 0.5f;
+                for (int px = minX; px <= maxX; ++px) {
+                    pxf = static_cast<float>(px) + 0.5f;
+                    float t = (len2 > 1e-5f) ? std::clamp(((pxf - x0) * segDx + (pyf - y0) * segDy) / len2, 0.0f, 1.0f) : 0.0f;
+                    float cx = x0 + t * segDx;
+                    float cy = y0 + t * segDy;
+                    float d = std::sqrt((pxf - cx) * (pxf - cx) + (pyf - cy) * (pyf - cy)) - halfThick;
+                    float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAATriangle(float x0, float y0, float x1, float y1, float x2, float y2, u32 color) noexcept {
+            if (!m_framebuffer || ((color >> 24) & 0xFFU) == 0U) return;
+            int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}) - 1.5f)));
+            int minY = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}) - 1.5f)));
+            int maxX = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}) + 1.5f)));
+            int maxY = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}) + 1.5f)));
+
+            auto edgeDist2 = [](float px, float py, float ax, float ay, float bx, float by) -> float {
+                float dx = bx - ax;
+                float dy = by - ay;
+                float l2 = dx * dx + dy * dy;
+                float t = (l2 > 1e-5f) ? std::clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0f, 1.0f) : 0.0f;
+                float rx = px - (ax + t * dx);
+                float ry = py - (ay + t * dy);
+                return rx * rx + ry * ry;
+            };
+
+            auto crossSign = [](float px, float py, float ax, float ay, float bx, float by) -> float {
+                return (px - bx) * (ay - by) - (ax - bx) * (py - by);
+            };
+
+            for (int py = minY; py <= maxY; ++py) {
+                float pyf = static_cast<float>(py) + 0.5f;
+                for (int px = minX; px <= maxX; ++px) {
+                    float pxf = static_cast<float>(px) + 0.5f;
+                    float c0 = crossSign(pxf, pyf, x0, y0, x1, y1);
+                    float c1 = crossSign(pxf, pyf, x1, y1, x2, y2);
+                    float c2 = crossSign(pxf, pyf, x2, y2, x0, y0);
+                    bool hasNeg = (c0 < 0.0f) || (c1 < 0.0f) || (c2 < 0.0f);
+                    bool hasPos = (c0 > 0.0f) || (c1 > 0.0f) || (c2 > 0.0f);
+                    bool inside = !(hasNeg && hasPos);
+
+                    float d2 = std::min({
+                        edgeDist2(pxf, pyf, x0, y0, x1, y1),
+                        edgeDist2(pxf, pyf, x1, y1, x2, y2),
+                        edgeDist2(pxf, pyf, x2, y2, x0, y0)
+                    });
+                    float sd = (inside ? -1.0f : 1.0f) * std::sqrt(d2);
+                    float cov = std::clamp(0.5f - sd, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAARoundedBox(float x, float y, float w, float h, float radius, u32 color) noexcept {
+            if (!m_framebuffer || w <= 0.0f || h <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            float hx = w * 0.5f;
+            float hy = h * 0.5f;
+            float r = std::clamp(radius, 0.0f, std::min(hx, hy));
+            float cx = x + hx;
+            float cy = y + hy;
+            float ix = hx - r;
+            float iy = hy - r;
+
+            int minX = std::max(0, static_cast<int>(std::floor(x - 1.5f)));
+            int minY = std::max(0, static_cast<int>(std::floor(y - 1.5f)));
+            int maxX = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(x + w + 1.5f)));
+            int maxY = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(y + h + 1.5f)));
+
+            for (int py = minY; py <= maxY; ++py) {
+                float qy = std::abs((static_cast<float>(py) + 0.5f) - cy) - iy;
+                for (int px = minX; px <= maxX; ++px) {
+                    float qx = std::abs((static_cast<float>(px) + 0.5f) - cx) - ix;
+                    float ox = std::max(qx, 0.0f);
+                    float oy = std::max(qy, 0.0f);
+                    float sd = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+                    float cov = std::clamp(0.5f - sd, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
+        void drawAARoundedBoxOutline(float x, float y, float w, float h, float radius, float thickness, u32 color) noexcept {
+            if (!m_framebuffer || w <= 0.0f || h <= 0.0f || thickness <= 0.0f || ((color >> 24) & 0xFFU) == 0U) return;
+            float hx = w * 0.5f;
+            float hy = h * 0.5f;
+            float r = std::clamp(radius, 0.0f, std::min(hx, hy));
+            float cx = x + hx;
+            float cy = y + hy;
+            float ix = hx - r;
+            float iy = hy - r;
+            float ht = thickness * 0.5f;
+
+            int minX = std::max(0, static_cast<int>(std::floor(x - 1.5f)));
+            int minY = std::max(0, static_cast<int>(std::floor(y - 1.5f)));
+            int maxX = std::min(static_cast<int>(m_width) - 1, static_cast<int>(std::ceil(x + w + 1.5f)));
+            int maxY = std::min(static_cast<int>(m_height) - 1, static_cast<int>(std::ceil(y + h + 1.5f)));
+
+            for (int py = minY; py <= maxY; ++py) {
+                float qy = std::abs((static_cast<float>(py) + 0.5f) - cy) - iy;
+                for (int px = minX; px <= maxX; ++px) {
+                    float qx = std::abs((static_cast<float>(px) + 0.5f) - cx) - ix;
+                    float ox = std::max(qx, 0.0f);
+                    float oy = std::max(qy, 0.0f);
+                    float sd = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+                    float ringDist = std::abs(sd + ht) - ht;
+                    float cov = std::clamp(0.5f - ringDist, 0.0f, 1.0f);
+                    if (cov > 0.0f) plotCoverage(px, py, color, cov);
+                }
+            }
+        }
+
         void drawFocusBorder(int x, int y, int w, int h, int radius) {
             int thickness = std::max(3, s(3));
             drawRoundedRectOutline(x, y, w, h, radius, thickness, getFocusPulseColor());
+        }
+
+        void drawElevatedSurface(
+            int x,
+            int y,
+            int w,
+            int h,
+            int radius,
+            bool focused,
+            bool dimmed = false,
+            u8 flashAlpha = 0
+        ) {
+            u32 bg = focused ? Colors::CARD_FOCUS : (dimmed ? Colors::CARD_DIMMED : Colors::CARD_IDLE);
+            drawRoundedRect(x, y, w, h, radius, bg);
+            drawRoundedRectOutline(x, y, w, h, radius, sMin1(1), Colors::DIVIDER);
+            if (focused && w > 2 * radius) {
+                drawRect(x + radius, y + sMin1(1), w - 2 * radius, sMin1(1), Colors::CARD_HIGHLIGHT);
+            }
+            if (flashAlpha > 0) {
+                drawAARoundedBox(
+                    static_cast<float>(x), static_cast<float>(y),
+                    static_cast<float>(w), static_cast<float>(h),
+                    static_cast<float>(radius), withAlpha(Colors::TEXT_PRIMARY, flashAlpha)
+                );
+            }
+        }
+
+        void drawProgressBarWithShimmer(int x, int y, int w, int h, int radius, float fraction, u32 fillColor) {
+            drawRoundedRect(x, y, w, h, radius, Colors::PANEL_BG);
+            drawRoundedRectOutline(x, y, w, h, radius, sMin1(1), Colors::DIVIDER);
+
+            float f = std::clamp(fraction, 0.0f, 1.0f);
+            int fillW = static_cast<int>(std::lround(static_cast<float>(w) * f));
+            if (fillW <= 0) return;
+
+            int clampedW = std::max(h, fillW);
+            drawRoundedRect(x, y, clampedW, h, radius, fillColor);
+
+            ScopedRoundedClip clip(*this, Rect{x, y, clampedW, h}, radius);
+            int bandW = s(44);
+            int cycle = w + bandW * 2;
+            int offset = static_cast<int>((m_frameCounter * static_cast<u64>(sMin1(6))) % static_cast<u64>(std::max(1, cycle)));
+            int sx = x - bandW + offset;
+            float slope = static_cast<float>(h) * 0.45f;
+            for (int dy = 0; dy < h; ++dy) {
+                int rx = sx + static_cast<int>(std::lround(slope * (static_cast<float>(h - dy) / static_cast<float>(std::max(1, h)))));
+                drawRect(rx, y + dy, bandW, 1, withAlpha(Colors::TEXT_PRIMARY, 42));
+            }
+        }
+
+        void drawPulsingStatusDot(int cx, int cy, int dotR, bool connected) {
+            if (connected) {
+                float t = 0.5f + 0.5f * std::sin(static_cast<float>(m_frameCounter) * 0.075f);
+                float haloR = static_cast<float>(dotR) * (1.45f + 0.55f * t);
+                u8 haloA = static_cast<u8>(std::lround(96.0f - 56.0f * t));
+                drawAARing(
+                    static_cast<float>(cx),
+                    static_cast<float>(cy),
+                    haloR,
+                    static_cast<float>(sMin1(1)) * 1.4f,
+                    withAlpha(Colors::SUCCESS_ICON, haloA)
+                );
+            }
+            drawAACircle(
+                static_cast<float>(cx),
+                static_cast<float>(cy),
+                static_cast<float>(dotR),
+                connected ? Colors::SUCCESS_ICON : Colors::ERROR
+            );
         }
 
         void drawText(int x, int y, std::string_view text, int pixelHeight, u32 color) {
@@ -315,8 +755,11 @@ namespace UI {
                         for (int gx = 0; gx < g->width; ++gx) {
                             uint8_t alpha = g->bitmap[static_cast<size_t>(gy * g->width + gx)];
                             if (alpha > 0) {
-                                u32 blended = (color & 0x00FFFFFF) | (static_cast<u32>(alpha) << 24);
-                                setPixel(drawX + gx, drawY + gy, blended);
+                                u32 baseA = (color >> 24) & 0xFFU;
+                                u32 outA = (baseA * static_cast<u32>(alpha)) / 255U;
+                                if (outA > 0U) {
+                                    setPixel(drawX + gx, drawY + gy, (color & 0x00FFFFFFU) | (outA << 24));
+                                }
                             }
                         }
                     }
@@ -410,15 +853,7 @@ namespace UI {
 
         void fillCircle(int cx, int cy, int radius, u32 color) {
             if (radius <= 0 || !m_framebuffer) return;
-            int r2 = radius * radius;
-            for (int y = -radius; y <= radius; ++y) {
-                int dy2 = y * y;
-                for (int x = -radius; x <= radius; ++x) {
-                    if (x * x + dy2 <= r2) {
-                        setPixel(cx + x, cy + y, color);
-                    }
-                }
-            }
+            drawAACircle(static_cast<float>(cx), static_cast<float>(cy), static_cast<float>(radius), color);
         }
 
         int drawButtonGlyph(int x, int centerY, std::string_view btn, int radius) {
@@ -429,7 +864,7 @@ namespace UI {
             int h = radius * 2;
             int y = centerY - radius;
 
-            drawRoundedRect(x, y, w, h, radius, Colors::BADGE_BG);
+            drawAARoundedBox(static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), static_cast<float>(radius), Colors::BADGE_BG);
             int tx = x + (w - textW) / 2;
             int ty = centerY - (fontH / 2) - sMin1(1);
             drawText(tx, ty, btn, fontH, Colors::TEXT_DARK);
@@ -496,85 +931,6 @@ namespace UI {
             }
         }
 
-        void drawGoogleDriveIcon(int cx, int cy, int size) {
-            int half = size / 2;
-            int w = std::max(2, static_cast<int>(static_cast<float>(size) * 0.35f));
-            int stroke = std::max(2, size / 12);
-            for (int dy = -half; dy <= 0; ++dy) {
-                int sx = cx + (-dy / 2);
-                drawRect(sx, cy + dy, w, stroke, Colors::DRIVE_YELLOW);
-            }
-            for (int dy = 0; dy <= half; ++dy) {
-                int sx = cx + (dy / 2);
-                drawRect(sx, cy + dy, w, stroke, Colors::DRIVE_GREEN);
-            }
-            int h = std::max(2, static_cast<int>(static_cast<float>(size) * 0.40f));
-            for (int dx = -half; dx <= 0; ++dx) {
-                int sy = cy + (-dx / 2);
-                drawRect(cx + dx, sy, stroke, h, Colors::DRIVE_BLUE);
-            }
-        }
-
-        void drawCloudUploadIcon(int cx, int cy, int size, u32 color) {
-            int r = std::max(3, size / 4);
-            fillCircle(cx - r, cy, r, color);
-            fillCircle(cx, cy - r / 2, static_cast<int>(static_cast<float>(r) * 1.3f), color);
-            fillCircle(cx + r, cy, r, color);
-            drawRect(cx - r, cy, r * 2, r, color);
-
-            u32 arrowColor = Colors::PANEL_BG;
-            int ah = std::max(4, size / 3);
-            int stemW = std::max(2, size / 7);
-            int tipSpan = std::max(4, size / 4);
-            drawRect(cx - stemW / 2, cy - ah / 4, stemW, ah, arrowColor);
-            for (int i = 0; i <= tipSpan; ++i) {
-                drawRect(cx - i, cy - ah / 4 + i, i * 2 + 1, 1, arrowColor);
-            }
-        }
-
-        void drawCloudDownloadIcon(int cx, int cy, int size, u32 color) {
-            int r = std::max(3, size / 4);
-            fillCircle(cx - r, cy, r, color);
-            fillCircle(cx, cy - r / 2, static_cast<int>(static_cast<float>(r) * 1.3f), color);
-            fillCircle(cx + r, cy, r, color);
-            drawRect(cx - r, cy, r * 2, r, color);
-
-            u32 arrowColor = Colors::PANEL_BG;
-            int ah = std::max(4, size / 3);
-            int stemW = std::max(2, size / 7);
-            int tipSpan = std::max(4, size / 4);
-            int topY = cy - ah / 3;
-            int tipY = topY + ah;
-            drawRect(cx - stemW / 2, topY, stemW, std::max(2, ah - tipSpan), arrowColor);
-            for (int i = 0; i <= tipSpan; ++i) {
-                drawRect(cx - (tipSpan - i), tipY - tipSpan + i, (tipSpan - i) * 2 + 1, 1, arrowColor);
-            }
-        }
-
-        void drawGamepadIcon(int cx, int cy, int size, u32 color) {
-            int w = size;
-            int h = std::max(6, (size * 2) / 3);
-            int x = cx - w / 2;
-            int y = cy - h / 2;
-            drawRoundedRect(x, y, w, h, std::max(3, size / 5), color);
-
-            int dArm = std::max(3, size / 4);
-            int dThick = std::max(2, size / 9);
-            int dX = x + std::max(4, size / 4);
-            int dY = cy;
-            drawRect(dX - dArm / 2, dY - dThick / 2, dArm, dThick, Colors::PANEL_BG);
-            drawRect(dX - dThick / 2, dY - dArm / 2, dThick, dArm, Colors::PANEL_BG);
-
-            int bX = x + w - std::max(5, size / 4);
-            int bY = cy;
-            int btnOff = std::max(2, size / 9);
-            int btnR = std::max(1, size / 18);
-            fillCircle(bX, bY - btnOff, btnR, Colors::WARNING);
-            fillCircle(bX, bY + btnOff, btnR, Colors::SUCCESS_ICON);
-            fillCircle(bX - btnOff, bY, btnR, Colors::ACTION_CLOUD);
-            fillCircle(bX + btnOff, bY, btnR, Colors::ERROR);
-        }
-
     private:
         void drawCorner(int cx, int cy, int r, int mask, u32 color) {
             int r2 = r * r;
@@ -618,6 +974,9 @@ namespace UI {
         u32* m_framebuffer;
         bool m_isDocked;
         u64 m_frameCounter;
+        bool m_hasClip;
+        Rect m_clipRect;
+        int m_clipRadius;
         FontRenderer m_font;
     };
 

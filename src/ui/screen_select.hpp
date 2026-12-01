@@ -25,6 +25,8 @@ namespace UI {
         );
 
         void refreshGames();
+        void resetFocusAnimation() noexcept { m_focusLerp.reset(); }
+        void triggerPressFlash() noexcept { m_pressFlash.trigger(m_selectedIndex); }
         void handleInput(u64 kDown);
         SelectTouchAction handleTouch(const TouchEvent& touch);
         void render();
@@ -40,6 +42,9 @@ namespace UI {
         std::vector<Storage::GameSaveInfo> m_games;
         int m_selectedIndex;
         int m_scrollOffset;
+
+        FocusLerp m_focusLerp;
+        PressFlash m_pressFlash;
 
         std::array<FooterHitBox, 4> m_footerHits{};
         size_t m_footerHitCount;

@@ -61,10 +61,14 @@ namespace UI {
         ScreenRestore m_screenRestore;
 
         int m_settingsOption;
+        FocusLerp m_settingsFocusLerp;
+        PressFlash m_settingsPressFlash;
         std::array<FooterHitBox, 4> m_settingsFooterHits{};
         size_t m_settingsFooterHitCount;
 
         int m_updateModalFocus;
+        FocusLerp m_updateFocusLerp;
+        PressFlash m_updatePressFlash;
         bool m_updateDismissedThisSession;
         bool m_exitForReload;
         Core::Screen m_updateReturnScreen;

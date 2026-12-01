@@ -30,6 +30,8 @@ namespace UI {
         );
 
         void refreshSummary();
+        void resetFocusAnimation() noexcept { m_focusLerp.reset(); }
+        void triggerPressFlash() noexcept { m_pressFlash.trigger(m_selectedCard); }
         void handleInput(u64 kDown);
         MainTouchAction handleTouch(const TouchEvent& touch);
         void render();
@@ -63,6 +65,9 @@ namespace UI {
         int m_selectedCard;
         int m_lastTopColumn;
         bool m_lastConfigured;
+
+        FocusLerp m_focusLerp;
+        PressFlash m_pressFlash;
 
         std::string m_profileLabel;
         std::vector<Storage::GameSaveInfo> m_detectedGames;

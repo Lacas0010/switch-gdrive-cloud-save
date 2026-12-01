@@ -1,4 +1,5 @@
 #include "screen_select.hpp"
+#include "icons.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -30,6 +31,7 @@ namespace UI {
         if (m_scrollOffset > m_selectedIndex) {
             m_scrollOffset = m_selectedIndex;
         }
+        m_focusLerp.reset();
     }
 
     u64 ScreenSelect::getSelectedTitleId() const noexcept {
@@ -108,11 +110,12 @@ namespace UI {
             int y = startY + (i - m_scrollOffset) * (cardH + spacing);
             Rect cardRect{startX, y, cardW, cardH};
             if (cardRect.contains(touch.x, touch.y)) {
-                int btnX = startX + cardW - m_display.s(164);
+                int btnX = startX + cardW - m_display.s(174);
                 bool hitSyncBtn = (touch.x >= btnX);
                 bool wasSelected = (m_selectedIndex == i);
                 m_selectedIndex = i;
                 if (hitSyncBtn || wasSelected) {
+                    m_pressFlash.trigger(i);
                     return SelectTouchAction::SYNC_SELECTED;
                 }
                 return SelectTouchAction::NONE;
@@ -143,7 +146,10 @@ namespace UI {
         }
         int countH = m_display.s(16);
         int countW = m_display.getFont().measureTextWidth(countBuf, countH);
-        m_display.drawText(dispW - m_display.s(36) - countW, m_display.s(23), countBuf, countH, Colors::TEXT_MUTED);
+        int gpSize = m_display.s(16);
+        int countX = dispW - m_display.s(36) - countW;
+        Icons::drawGamepad(m_display, countX - m_display.s(8) - gpSize / 2, m_display.s(31), gpSize, Colors::TEXT_MUTED, Colors::CANVAS_BG);
+        m_display.drawText(countX, m_display.s(23), countBuf, countH, Colors::TEXT_MUTED);
         m_display.drawRect(marginX, headerH - m_display.sMin1(1), dispW - 2 * marginX, m_display.sMin1(1), Colors::DIVIDER);
 
         static constexpr int kMaxVisible = 5;
@@ -162,14 +168,19 @@ namespace UI {
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(54), "Nenhum save de jogo encontrado no console.", m_display.s(19), Colors::TEXT_PRIMARY);
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(88), "Inicie um título ao menos uma vez ou utilize Restaurar da Nuvem.", m_display.s(15), Colors::TEXT_MUTED);
         } else {
+            Rect targetFocusRect{};
+            bool hasFocusRect = false;
+
             int endIndex = std::min(static_cast<int>(m_games.size()), m_scrollOffset + kMaxVisible);
             for (int i = m_scrollOffset; i < endIndex; ++i) {
                 int y = startY + (i - m_scrollOffset) * (cardH + spacing);
                 bool isSelected = (i == m_selectedIndex);
 
-                u32 bg = isSelected ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
-                m_display.drawRoundedRect(startX, y, cardW, cardH, radius, bg);
-                m_display.drawRoundedRectOutline(startX, y, cardW, cardH, radius, m_display.sMin1(1), Colors::DIVIDER);
+                m_display.drawElevatedSurface(startX, y, cardW, cardH, radius, isSelected, false, m_pressFlash.alphaFor(i));
+                if (isSelected) {
+                    targetFocusRect = Rect{startX, y, cardW, cardH};
+                    hasFocusRect = true;
+                }
 
                 u64 tid = m_games[static_cast<size_t>(i)].titleId;
                 const auto& meta = m_textures.getGameMetadata(tid);
@@ -184,12 +195,12 @@ namespace UI {
                     m_display.drawRoundedTexture(iconX, iconY, iconSize, iconSize, iconRadius, meta.icon.pixels.data(), meta.icon.width, meta.icon.height);
                 } else {
                     m_display.drawRoundedRect(iconX, iconY, iconSize, iconSize, iconRadius, Colors::PANEL_BG);
-                    m_display.drawGamepadIcon(iconX + iconSize / 2, iconY + iconSize / 2, m_display.s(30), Colors::TEXT_SECONDARY);
+                    Icons::drawGamepad(m_display, iconX + iconSize / 2, iconY + iconSize / 2, m_display.s(30), Colors::TEXT_SECONDARY, Colors::PANEL_BG);
                 }
                 m_display.drawRoundedRectOutline(iconX, iconY, iconSize, iconSize, iconRadius, m_display.sMin1(1), Colors::DIVIDER);
 
-                // Botão tátil [ Sincronizar ] à direita
-                int btnW = m_display.s(140);
+                // Botão tátil [ CloudUpload Sincronizar ] à direita
+                int btnW = m_display.s(156);
                 int btnH = m_display.s(38);
                 int btnX = startX + cardW - btnW - m_display.s(18);
                 int btnY = y + (cardH - btnH) / 2;
@@ -199,24 +210,41 @@ namespace UI {
                 if (!isSelected) {
                     m_display.drawRoundedRectOutline(btnX, btnY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
                 }
-                int btnFontH = m_display.s(15);
-                int lblW = m_display.getFont().measureTextWidth("Sincronizar", btnFontH);
-                m_display.drawText(btnX + (btnW - lblW) / 2, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Sincronizar", btnFontH, btnTxt);
 
-                // Título e metadados com truncamento seguro
+                int btnFontH = m_display.s(15);
+                int icoSz = m_display.s(16);
+                int icoGap = m_display.s(7);
+                int lblW = m_display.getFont().measureTextWidth("Sincronizar", btnFontH);
+                int totBtnW = icoSz + icoGap + lblW;
+                int contentX = btnX + (btnW - totBtnW) / 2;
+                Icons::drawCloudUpload(m_display, contentX + icoSz / 2, btnY + btnH / 2, icoSz, btnTxt, btnBg);
+                m_display.drawText(contentX + icoSz + icoGap, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Sincronizar", btnFontH, btnTxt);
+
+                // Título e metadados com ícone Clock (sem ponto separador ASCII)
                 int textX = iconX + iconSize + m_display.s(18);
                 int textMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
                 m_display.drawTextTruncated(textX, y + m_display.s(18), meta.name, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
 
-                char subText[128];
-                std::time_t ts = m_games[static_cast<size_t>(i)].lastModified;
-                std::string tsStr = Utils::TimeUtil::formatUtcDateTime(ts);
-                std::snprintf(subText, sizeof(subText), "Versão %s  •  Último Backup: %s", meta.version.c_str(), tsStr.c_str());
-                m_display.drawTextTruncated(textX, y + m_display.s(50), subText, m_display.s(14), textMaxW, Colors::TEXT_SECONDARY);
+                char verText[64];
+                std::snprintf(verText, sizeof(verText), "Versão %s", meta.version.c_str());
+                int subY = y + m_display.s(50);
+                int subH = m_display.s(14);
+                m_display.drawText(textX, subY, verText, subH, Colors::TEXT_SECONDARY);
+                int verW = m_display.getFont().measureTextWidth(verText, subH);
 
-                if (isSelected) {
-                    m_display.drawFocusBorder(startX, y, cardW, cardH, radius);
-                }
+                int clockX = textX + verW + m_display.s(18);
+                int clockSz = m_display.s(14);
+                Icons::drawClock(m_display, clockX + clockSz / 2, subY + m_display.s(8), clockSz, Colors::TEXT_MUTED);
+
+                std::time_t ts = m_games[static_cast<size_t>(i)].lastModified;
+                std::string tsStr = "Último Backup: " + Utils::TimeUtil::formatUtcDateTime(ts);
+                int dateX = clockX + clockSz + m_display.s(7);
+                m_display.drawTextTruncated(dateX, subY, tsStr, subH, std::max(m_display.s(40), textX + textMaxW - dateX), Colors::TEXT_SECONDARY);
+            }
+
+            if (hasFocusRect) {
+                Rect lerped = m_focusLerp.update(targetFocusRect);
+                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
             }
 
             if (hasScroll) {
@@ -228,12 +256,12 @@ namespace UI {
 
                 m_display.drawRoundedRect(scrollX, startY, btnW, btnH, m_display.s(8), canUp ? Colors::CARD_IDLE : Colors::PANEL_BG);
                 m_display.drawRoundedRectOutline(scrollX, startY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
-                m_display.drawText(scrollX + m_display.s(16), startY + m_display.s(16), "^", m_display.s(20), canUp ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+                Icons::drawChevronUp(m_display, scrollX + btnW / 2, startY + btnH / 2, m_display.s(22), canUp ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
 
                 int downY = footerY - m_display.s(72);
                 m_display.drawRoundedRect(scrollX, downY, btnW, btnH, m_display.s(8), canDown ? Colors::CARD_IDLE : Colors::PANEL_BG);
                 m_display.drawRoundedRectOutline(scrollX, downY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
-                m_display.drawText(scrollX + m_display.s(16), downY + m_display.s(16), "v", m_display.s(20), canDown ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+                Icons::drawChevronDown(m_display, scrollX + btnW / 2, downY + btnH / 2, m_display.s(22), canDown ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
             }
         }
 
@@ -244,6 +272,7 @@ namespace UI {
         };
         m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
         m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
+        m_pressFlash.tick();
     }
 
 } // namespace UI

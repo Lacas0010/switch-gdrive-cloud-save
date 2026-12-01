@@ -1,4 +1,5 @@
 #include "screen_restore.hpp"
+#include "icons.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -229,11 +230,12 @@ namespace UI {
             int y = startY + (i - m_scrollOffset) * (cardH + spacing);
             Rect cardRect{startX, y, cardW, cardH};
             if (cardRect.contains(touch.x, touch.y)) {
-                int btnX = startX + cardW - m_display.s(164);
+                int btnX = startX + cardW - m_display.s(174);
                 bool hitRestoreBtn = (touch.x >= btnX);
                 bool wasAlreadySelected = (m_selectedIndex == i);
                 m_selectedIndex = i;
                 if (hitRestoreBtn || wasAlreadySelected) {
+                    m_pressFlash.trigger(i);
                     return RestoreTouchAction::RESTORE_SELECTED;
                 }
                 return RestoreTouchAction::NONE;
@@ -279,7 +281,14 @@ namespace UI {
         }
         int countH = m_display.s(16);
         int countW = m_display.getFont().measureTextWidth(countBuf, countH);
-        m_display.drawText(dispW - m_display.s(36) - countW, m_display.s(23), countBuf, countH, loading ? Colors::CYAN_BRIGHT : Colors::TEXT_MUTED);
+        int countX = dispW - m_display.s(36) - countW;
+        int hdrIcoSz = m_display.s(16);
+        if (loading) {
+            Icons::drawRefreshCircular(m_display, countX - m_display.s(8) - hdrIcoSz / 2, m_display.s(32), hdrIcoSz, Colors::CYAN_BRIGHT);
+        } else {
+            Icons::drawCloudCheck(m_display, countX - m_display.s(8) - hdrIcoSz / 2, m_display.s(32), hdrIcoSz, Colors::TEXT_MUTED);
+        }
+        m_display.drawText(countX, m_display.s(23), countBuf, countH, loading ? Colors::CYAN_BRIGHT : Colors::TEXT_MUTED);
         m_display.drawRect(marginX, headerH - m_display.sMin1(1), dispW - 2 * marginX, m_display.sMin1(1), Colors::DIVIDER);
 
         static constexpr int kMaxVisible = 5;
@@ -301,7 +310,8 @@ namespace UI {
             int boxH = m_display.s(170);
             m_display.drawRoundedRect(startX, startY, dispW - 2 * marginX, boxH, radius, Colors::PANEL_BG);
             m_display.drawRoundedRectOutline(startX, startY, dispW - 2 * marginX, boxH, radius, m_display.sMin1(1), Colors::ERROR);
-            m_display.drawText(startX + m_display.s(28), startY + m_display.s(36), "Erro ao consultar o Google Drive:", m_display.s(19), Colors::ERROR);
+            Icons::drawWarningTriangle(m_display, startX + m_display.s(38), startY + m_display.s(46), m_display.s(20), Colors::ERROR);
+            m_display.drawText(startX + m_display.s(56), startY + m_display.s(36), "Erro ao consultar o Google Drive:", m_display.s(19), Colors::ERROR);
             m_display.drawTextTruncated(startX + m_display.s(28), startY + m_display.s(72), errCopy, m_display.s(15), dispW - 2 * marginX - m_display.s(56), Colors::WARNING);
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(110), "Pressione (X) para tentar novamente.", m_display.s(14), Colors::TEXT_MUTED);
         } else if (snapshot.empty()) {
@@ -311,15 +321,20 @@ namespace UI {
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(48), "Nenhum save encontrado na pasta configurada do Google Drive.", m_display.s(19), Colors::TEXT_PRIMARY);
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(84), "Realize um Backup Completo na tela inicial ou pressione (X) para atualizar.", m_display.s(15), Colors::TEXT_MUTED);
         } else {
+            Rect targetFocusRect{};
+            bool hasFocusRect = false;
+
             int endIndex = std::min(static_cast<int>(snapshot.size()), scrollOff + kMaxVisible);
             for (int i = scrollOff; i < endIndex; ++i) {
                 int y = startY + (i - scrollOff) * (cardH + spacing);
                 bool isSelected = (i == selIdx);
                 const auto& cand = snapshot[static_cast<size_t>(i)];
 
-                u32 bg = isSelected ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
-                m_display.drawRoundedRect(startX, y, cardW, cardH, radius, bg);
-                m_display.drawRoundedRectOutline(startX, y, cardW, cardH, radius, m_display.sMin1(1), Colors::DIVIDER);
+                m_display.drawElevatedSurface(startX, y, cardW, cardH, radius, isSelected, false, m_pressFlash.alphaFor(i));
+                if (isSelected) {
+                    targetFocusRect = Rect{startX, y, cardW, cardH};
+                    hasFocusRect = true;
+                }
 
                 const auto& meta = m_textures.getGameMetadata(cand.driveFile.titleId);
 
@@ -333,12 +348,12 @@ namespace UI {
                     m_display.drawRoundedTexture(iconX, iconY, iconSize, iconSize, iconRadius, meta.icon.pixels.data(), meta.icon.width, meta.icon.height);
                 } else {
                     m_display.drawRoundedRect(iconX, iconY, iconSize, iconSize, iconRadius, Colors::PANEL_BG);
-                    m_display.drawGamepadIcon(iconX + iconSize / 2, iconY + iconSize / 2, m_display.s(30), Colors::TEXT_SECONDARY);
+                    Icons::drawGamepad(m_display, iconX + iconSize / 2, iconY + iconSize / 2, m_display.s(30), Colors::TEXT_SECONDARY, Colors::PANEL_BG);
                 }
                 m_display.drawRoundedRectOutline(iconX, iconY, iconSize, iconSize, iconRadius, m_display.sMin1(1), Colors::DIVIDER);
 
-                // Botão tátil [ Restaurar ] à direita
-                int btnW = m_display.s(140);
+                // Botão tátil [ CloudDownload Restaurar ] à direita
+                int btnW = m_display.s(156);
                 int btnH = m_display.s(38);
                 int btnX = startX + cardW - btnW - m_display.s(18);
                 int btnY = y + (cardH - btnH) / 2;
@@ -348,36 +363,107 @@ namespace UI {
                 if (!isSelected) {
                     m_display.drawRoundedRectOutline(btnX, btnY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
                 }
-                int btnFontH = m_display.s(15);
-                int lblW = m_display.getFont().measureTextWidth("Restaurar", btnFontH);
-                m_display.drawText(btnX + (btnW - lblW) / 2, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Restaurar", btnFontH, btnTxt);
 
-                // Nome e linhas de comparação Drive vs Local com truncamento seguro
+                int btnFontH = m_display.s(15);
+                int icoSz = m_display.s(16);
+                int icoGap = m_display.s(7);
+                int lblW = m_display.getFont().measureTextWidth("Restaurar", btnFontH);
+                int totBtnW = icoSz + icoGap + lblW;
+                int contentX = btnX + (btnW - totBtnW) / 2;
+                Icons::drawCloudDownload(m_display, contentX + icoSz / 2, btnY + btnH / 2, icoSz, btnTxt, btnBg);
+                m_display.drawText(contentX + icoSz + icoGap, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Restaurar", btnFontH, btnTxt);
+
+                // Pílula de Status Comparativo
+                enum class StatusKind { NEW_FOR_CONSOLE, CLOUD_NEWER, LOCAL_NEWER, IN_SYNC };
+                StatusKind stKind = StatusKind::IN_SYNC;
+                std::string_view pillLbl = "Sincronizado";
+                u32 pillAccent = Colors::SUCCESS_TEXT;
+
+                if (!cand.hasLocalSave) {
+                    stKind = StatusKind::NEW_FOR_CONSOLE;
+                    pillLbl = "Novo no console";
+                    pillAccent = Colors::PURPLE_SOFT;
+                } else if (cand.driveFile.modifiedTime > cand.localModifiedTime) {
+                    stKind = StatusKind::CLOUD_NEWER;
+                    pillLbl = "Nuvem mais nova";
+                    pillAccent = Colors::ACTION_CLOUD;
+                } else if (cand.localModifiedTime > cand.driveFile.modifiedTime) {
+                    stKind = StatusKind::LOCAL_NEWER;
+                    pillLbl = "Local mais recente";
+                    pillAccent = Colors::WARNING;
+                }
+
+                int pillFontH = m_display.s(12);
+                int pillIcoSz = m_display.s(13);
+                int pillPadX = m_display.s(10);
+                int pillIcoGap = m_display.s(6);
+                int pillTxtW = m_display.getFont().measureTextWidth(pillLbl, pillFontH);
+                int pillW = pillPadX * 2 + pillIcoSz + pillIcoGap + pillTxtW;
+                int pillH = m_display.s(24);
+                int pillX = btnX - m_display.s(16) - pillW;
+                int pillY = y + m_display.s(11);
+
+                m_display.drawAARoundedBox(
+                    static_cast<float>(pillX), static_cast<float>(pillY),
+                    static_cast<float>(pillW), static_cast<float>(pillH),
+                    static_cast<float>(pillH) * 0.5f,
+                    withAlpha(pillAccent, 34)
+                );
+                m_display.drawAARoundedBoxOutline(
+                    static_cast<float>(pillX), static_cast<float>(pillY),
+                    static_cast<float>(pillW), static_cast<float>(pillH),
+                    static_cast<float>(pillH) * 0.5f, static_cast<float>(m_display.sMin1(1)),
+                    withAlpha(pillAccent, 96)
+                );
+
+                int pillIcoCx = pillX + pillPadX + pillIcoSz / 2;
+                int pillIcoCy = pillY + pillH / 2;
+                if (stKind == StatusKind::NEW_FOR_CONSOLE) {
+                    Icons::drawSparklePlus(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
+                } else if (stKind == StatusKind::CLOUD_NEWER) {
+                    Icons::drawCloudDownload(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent,
+                                             isSelected ? Colors::CARD_HIGHLIGHT : Colors::CARD_IDLE);
+                } else if (stKind == StatusKind::LOCAL_NEWER) {
+                    Icons::drawWarningTriangle(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
+                } else {
+                    Icons::drawCheckCircle(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
+                }
+                m_display.drawText(
+                    pillX + pillPadX + pillIcoSz + pillIcoGap,
+                    pillY + (pillH - pillFontH) / 2 - m_display.sMin1(1),
+                    pillLbl,
+                    pillFontH,
+                    pillAccent
+                );
+
+                // Nome do jogo truncado antes da pílula + linhas de comparação Drive vs Local
                 int textX = iconX + iconSize + m_display.s(18);
-                int textMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
-                m_display.drawTextTruncated(textX, y + m_display.s(12), meta.name, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
+                int titleMaxW = std::max(m_display.s(80), pillX - textX - m_display.s(14));
+                int metaMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
+                m_display.drawTextTruncated(textX, y + m_display.s(12), meta.name, m_display.s(19), titleMaxW, Colors::TEXT_PRIMARY);
 
                 std::string driveDate = Utils::TimeUtil::formatUtcDateTime(cand.driveFile.modifiedTime);
                 std::string driveSize = formatSize(cand.driveFile.size);
                 char driveLine[160];
-                std::snprintf(driveLine, sizeof(driveLine), "Nuvem (Drive):  %s   •   %s", driveDate.c_str(), driveSize.c_str());
-                m_display.drawTextTruncated(textX, y + m_display.s(42), driveLine, m_display.s(14), textMaxW, Colors::ACTION_CLOUD);
+                std::snprintf(driveLine, sizeof(driveLine), "Nuvem (Drive):  %s   (%s)", driveDate.c_str(), driveSize.c_str());
+                m_display.drawTextTruncated(textX, y + m_display.s(43), driveLine, m_display.s(14), metaMaxW, Colors::ACTION_CLOUD);
 
                 char localLine[160];
                 if (cand.hasLocalSave) {
                     std::string localDate = Utils::TimeUtil::formatUtcDateTime(cand.localModifiedTime);
                     std::string localSize = formatSize(cand.localSizeBytes);
-                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): %s   •   %s", localDate.c_str(), localSize.c_str());
+                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): %s   (%s)", localDate.c_str(), localSize.c_str());
                     u32 localCol = (cand.driveFile.modifiedTime > cand.localModifiedTime) ? Colors::WARNING : Colors::SUCCESS_TEXT;
-                    m_display.drawTextTruncated(textX, y + m_display.s(66), localLine, m_display.s(14), textMaxW, localCol);
+                    m_display.drawTextTruncated(textX, y + m_display.s(67), localLine, m_display.s(14), metaMaxW, localCol);
                 } else {
                     std::snprintf(localLine, sizeof(localLine), "Local (Switch): Nenhum save local encontrado");
-                    m_display.drawTextTruncated(textX, y + m_display.s(66), localLine, m_display.s(14), textMaxW, Colors::TEXT_MUTED);
+                    m_display.drawTextTruncated(textX, y + m_display.s(67), localLine, m_display.s(14), metaMaxW, Colors::TEXT_MUTED);
                 }
+            }
 
-                if (isSelected) {
-                    m_display.drawFocusBorder(startX, y, cardW, cardH, radius);
-                }
+            if (hasFocusRect) {
+                Rect lerped = m_focusLerp.update(targetFocusRect);
+                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
             }
 
             if (hasScroll) {
@@ -389,12 +475,12 @@ namespace UI {
 
                 m_display.drawRoundedRect(scrollX, startY, btnW, btnH, m_display.s(8), canUp ? Colors::CARD_IDLE : Colors::PANEL_BG);
                 m_display.drawRoundedRectOutline(scrollX, startY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
-                m_display.drawText(scrollX + m_display.s(16), startY + m_display.s(16), "^", m_display.s(20), canUp ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+                Icons::drawChevronUp(m_display, scrollX + btnW / 2, startY + btnH / 2, m_display.s(22), canUp ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
 
                 int downY = footerY - m_display.s(72);
                 m_display.drawRoundedRect(scrollX, downY, btnW, btnH, m_display.s(8), canDown ? Colors::CARD_IDLE : Colors::PANEL_BG);
                 m_display.drawRoundedRectOutline(scrollX, downY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
-                m_display.drawText(scrollX + m_display.s(16), downY + m_display.s(16), "v", m_display.s(20), canDown ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+                Icons::drawChevronDown(m_display, scrollX + btnW / 2, downY + btnH / 2, m_display.s(22), canDown ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
             }
         }
 
@@ -406,6 +492,7 @@ namespace UI {
         };
         m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
         m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
+        m_pressFlash.tick();
     }
 
 } // namespace UI

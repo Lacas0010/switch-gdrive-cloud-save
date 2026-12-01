@@ -1,4 +1,5 @@
 #include "ui_manager.hpp"
+#include "icons.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -52,6 +53,7 @@ namespace UI {
             m_engine.startFullBackup();
         } else if (sel == 1) {
             m_screenRestore.setPreferredTitleId(0);
+            m_screenRestore.resetFocusAnimation();
             m_screenRestore.refreshAsync();
             m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
         } else if (sel == 2) {
@@ -72,6 +74,7 @@ namespace UI {
         } else if (option == 2) {
             m_updateReturnScreen = Core::Screen::SETTINGS;
             m_updateModalFocus = 0;
+            m_updateFocusLerp.reset();
             auto cur = m_updater.getProgress();
             if (cur.state != Network::UpdateState::UPDATE_AVAILABLE && !m_updater.isBusy()) {
                 m_updater.startCheckAsync(true);
@@ -87,11 +90,13 @@ namespace UI {
             m_screenMain.handleInput(kDown);
 #ifdef __SWITCH__
             if (kDown & HidNpadButton_A) {
+                m_screenMain.triggerPressFlash();
                 activateMainCard(m_screenMain.getSelectedIndex());
             } else if (kDown & HidNpadButton_Y) {
                 activateMainCard(3);
             } else if (kDown & HidNpadButton_Minus) {
                 m_settingsOption = 0;
+                m_settingsFocusLerp.reset();
                 m_stateMachine.setScreen(Core::Screen::SETTINGS);
             } else if (kDown & HidNpadButton_X) {
                 m_stateMachine.setScreen(Core::Screen::HELP_MODAL);
@@ -102,15 +107,18 @@ namespace UI {
 #ifdef __SWITCH__
             if (kDown & HidNpadButton_B) {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (kDown & HidNpadButton_A) {
                 u64 tid = m_screenSelect.getSelectedTitleId();
                 if (tid != 0) {
+                    m_screenSelect.triggerPressFlash();
                     m_engine.startSingleBackup(tid, m_textures.getTitleName(tid));
                 }
             } else if (kDown & HidNpadButton_X) {
                 u64 tid = m_screenSelect.getSelectedTitleId();
                 m_screenRestore.setPreferredTitleId(tid);
+                m_screenRestore.resetFocusAnimation();
                 m_screenRestore.refreshAsync();
                 m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
             }
@@ -120,9 +128,11 @@ namespace UI {
 #ifdef __SWITCH__
             if (kDown & HidNpadButton_B) {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (kDown & HidNpadButton_A) {
                 if (!m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
+                    m_screenRestore.triggerPressFlash();
                     auto cand = m_screenRestore.getSelectedCandidate();
                     m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
                 }
@@ -140,8 +150,10 @@ namespace UI {
                 m_settingsOption = (m_settingsOption + 2) % 3;
             } else if ((kDown & HidNpadButton_B) || (kDown & HidNpadButton_Minus)) {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (kDown & HidNpadButton_A) {
+                m_settingsPressFlash.trigger(m_settingsOption);
                 activateSettingsOption(m_settingsOption);
             }
 #endif
@@ -170,6 +182,7 @@ namespace UI {
             } else {
                 if ((kDown & HidNpadButton_A) || (kDown & HidNpadButton_B)) {
                     m_screenMain.refreshSummary();
+                    m_screenMain.resetFocusAnimation();
                     m_stateMachine.setScreen(Core::Screen::MAIN);
                 }
             }
@@ -188,6 +201,7 @@ namespace UI {
                              HidNpadButton_Down | HidNpadButton_StickLDown)) {
                     m_updateModalFocus = (m_updateModalFocus == 0) ? 1 : 0;
                 } else if (kDown & HidNpadButton_A) {
+                    m_updatePressFlash.trigger(m_updateModalFocus);
                     if (m_updateModalFocus == 0) {
                         m_updater.startDownloadAndApplyAsync();
                     } else {
@@ -224,6 +238,7 @@ namespace UI {
                 m_stateMachine.setScreen(Core::Screen::HELP_MODAL);
             } else if (act == MainTouchAction::OPEN_SETTINGS) {
                 m_settingsOption = 0;
+                m_settingsFocusLerp.reset();
                 m_stateMachine.setScreen(Core::Screen::SETTINGS);
             } else if (act == MainTouchAction::OPEN_OAUTH) {
                 activateMainCard(3);
@@ -234,10 +249,12 @@ namespace UI {
             auto act = m_screenSelect.handleTouch(touch);
             if (act == SelectTouchAction::BACK) {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (act == SelectTouchAction::OPEN_HISTORY) {
                 u64 tid = m_screenSelect.getSelectedTitleId();
                 m_screenRestore.setPreferredTitleId(tid);
+                m_screenRestore.resetFocusAnimation();
                 m_screenRestore.refreshAsync();
                 m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
             } else if (act == SelectTouchAction::SYNC_SELECTED) {
@@ -250,6 +267,7 @@ namespace UI {
             auto act = m_screenRestore.handleTouch(touch);
             if (act == RestoreTouchAction::BACK) {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (act == RestoreTouchAction::REFRESH) {
                 m_screenRestore.refreshAsync();
@@ -266,8 +284,10 @@ namespace UI {
                 if (m_settingsFooterHits[i].bounds.contains(touch.x, touch.y)) {
                     if (m_settingsFooterHits[i].actionId == 0) {
                         m_screenMain.refreshSummary();
+                        m_screenMain.resetFocusAnimation();
                         m_stateMachine.setScreen(Core::Screen::MAIN);
                     } else if (m_settingsFooterHits[i].actionId == 1) {
+                        m_settingsPressFlash.trigger(m_settingsOption);
                         activateSettingsOption(m_settingsOption);
                     }
                     return false;
@@ -286,6 +306,7 @@ namespace UI {
                 Rect btnRect{marginX, actionStartY + idx * (btnH + btnGap), leftW, btnH};
                 if (btnRect.contains(touch.x, touch.y)) {
                     m_settingsOption = idx;
+                    m_settingsPressFlash.trigger(idx);
                     activateSettingsOption(idx);
                     break;
                 }
@@ -327,6 +348,7 @@ namespace UI {
                 }
             } else {
                 m_screenMain.refreshSummary();
+                m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             }
         } else if (curScreen == Core::Screen::UPDATE_MODAL) {
@@ -344,13 +366,16 @@ namespace UI {
             } else if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
                 if (m_updatePrimaryBtn.contains(touch.x, touch.y)) {
                     m_updateModalFocus = 0;
+                    m_updatePressFlash.trigger(0);
                     m_updater.startDownloadAndApplyAsync();
                 } else if (m_updateSecondaryBtn.contains(touch.x, touch.y) || !modalRect.contains(touch.x, touch.y)) {
+                    m_updatePressFlash.trigger(1);
                     m_updateDismissedThisSession = true;
                     m_stateMachine.setScreen(m_updateReturnScreen);
                 } else if (touch.y >= modalY + modalH - m_display.s(56)) {
                     if (touch.x >= modalX + modalW - m_display.s(230)) {
                         m_updateModalFocus = 0;
+                        m_updatePressFlash.trigger(0);
                         m_updater.startDownloadAndApplyAsync();
                     } else {
                         m_updateDismissedThisSession = true;
@@ -388,6 +413,7 @@ namespace UI {
             curScreen == Core::Screen::MAIN) {
             m_updateReturnScreen = Core::Screen::MAIN;
             m_updateModalFocus = 0;
+            m_updateFocusLerp.reset();
             m_stateMachine.setScreen(Core::Screen::UPDATE_MODAL);
             return;
         }
@@ -427,7 +453,7 @@ namespace UI {
         int rightW = dispW - rightX - marginX;
         int radius = m_display.s(10);
 
-        // Coluna Esquerda: Resumo da Conta + 3 Ações interativas
+        // Coluna Esquerda: Resumo da Conta + 3 Ações com Badges Vetoriais
         int infoH = m_display.s(222);
         m_display.drawRoundedRect(marginX, topY, leftW, infoH, radius, Colors::PANEL_BG);
         m_display.drawRoundedRectOutline(marginX, topY, leftW, infoH, radius, m_display.sMin1(1), Colors::DIVIDER);
@@ -457,41 +483,73 @@ namespace UI {
         bool configured = m_client.isConfigured();
         drawSettingInfo("Status da Autenticação", configured ? "Conta Google vinculada (Refresh Token ativo)" : "Aguardando vinculação OAuth 2.0", configured ? Colors::SUCCESS_TEXT : Colors::WARNING);
 
-        // Botões interativos na esquerda
+        // Botões interativos na esquerda com badge 40x40 + ChevronRight
         int actionStartY = topY + infoH + m_display.s(16);
         int btnH = m_display.s(74);
         int btnGap = m_display.s(12);
+        int badgeSize = m_display.s(40);
+        int badgeR = m_display.s(8);
+        int chevSz = m_display.s(18);
+        Rect focusTarget{};
 
-        auto drawSettingAction = [&](int idx, int y, std::string_view title, std::string_view sub, u32 subCol) {
+        auto drawSettingAction = [&](int idx, int y, u32 badgeAccent, std::string_view title, std::string_view sub, u32 subCol) {
             bool focused = (m_settingsOption == idx);
-            u32 bg = focused ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
-            m_display.drawRoundedRect(marginX, y, leftW, btnH, radius, bg);
-            m_display.drawRoundedRectOutline(marginX, y, leftW, btnH, radius, m_display.sMin1(1), Colors::DIVIDER);
+            Rect cardRect{marginX, y, leftW, btnH};
+            if (focused) focusTarget = cardRect;
 
-            int textW = leftW - 2 * padX;
-            m_display.drawTextTruncated(marginX + padX, y + m_display.s(13), title, m_display.s(17), textW, Colors::TEXT_PRIMARY);
-            m_display.drawTextTruncated(marginX + padX, y + m_display.s(41), sub, m_display.s(13), textW, subCol);
+            m_display.drawElevatedSurface(cardRect.x, cardRect.y, cardRect.w, cardRect.h, radius, focused, false, m_settingsPressFlash.alphaFor(idx));
 
-            if (focused) {
-                m_display.drawFocusBorder(marginX, y, leftW, btnH, radius);
+            int badgeX = marginX + m_display.s(18);
+            int badgeY = y + (btnH - badgeSize) / 2;
+            m_display.drawRoundedRect(badgeX, badgeY, badgeSize, badgeSize, badgeR, Colors::PANEL_BG);
+            m_display.drawAARoundedBoxOutline(
+                static_cast<float>(badgeX), static_cast<float>(badgeY),
+                static_cast<float>(badgeSize), static_cast<float>(badgeSize),
+                static_cast<float>(badgeR), static_cast<float>(m_display.sMin1(1)),
+                withAlpha(badgeAccent, 88)
+            );
+
+            int bCx = badgeX + badgeSize / 2;
+            int bCy = badgeY + badgeSize / 2;
+            int icoSz = m_display.s(22);
+            if (idx == 0) {
+                Icons::drawWifiSignal(m_display, bCx, bCy, icoSz, badgeAccent);
+            } else if (idx == 1) {
+                Icons::drawGoogleDrive(m_display, bCx, bCy, icoSz);
+            } else {
+                Icons::drawRefreshCircular(m_display, bCx, bCy, icoSz, badgeAccent);
             }
+
+            int chevCx = marginX + leftW - m_display.s(26);
+            Icons::drawChevronRight(m_display, chevCx, y + btnH / 2, chevSz, focused ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+
+            int textX = badgeX + badgeSize + m_display.s(16);
+            int textW = (chevCx - chevSz / 2) - textX - m_display.s(12);
+            m_display.drawTextTruncated(textX, y + m_display.s(13), title, m_display.s(17), textW, Colors::TEXT_PRIMARY);
+            m_display.drawTextTruncated(textX, y + m_display.s(41), sub, m_display.s(13), textW, subCol);
         };
 
-        drawSettingAction(0, actionStartY, "Testar Conexão e Permissões da API", "Valida token OAuth 2.0, rede TLS e acesso à pasta no Drive", Colors::TEXT_SECONDARY);
-        drawSettingAction(1, actionStartY + btnH + btnGap, configured ? "Re-vincular / Trocar Conta Google" : "Vincular Conta Google", "Iniciar pareamento via código de dispositivo em google.com/device", Colors::TEXT_SECONDARY);
+        drawSettingAction(0, actionStartY, Colors::CYAN_BASE, "Testar Conexão e Permissões da API", "Valida token OAuth 2.0, rede TLS e acesso à pasta no Drive", Colors::TEXT_SECONDARY);
+        drawSettingAction(1, actionStartY + btnH + btnGap, Colors::DRIVE_BLUE, configured ? "Re-vincular / Trocar Conta Google" : "Vincular Conta Google", "Iniciar pareamento via código de dispositivo em google.com/device", Colors::TEXT_SECONDARY);
 
         auto upd = m_updater.getProgress();
         std::string updateSub;
         u32 updateSubCol = Colors::TEXT_SECONDARY;
+        u32 updateBadgeCol = Colors::SUCCESS_ICON;
         if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
             updateSub = "Nova versão disponível (" + upd.release.tagName + ") — pressione A para atualizar";
             updateSubCol = Colors::CYAN_BRIGHT;
+            updateBadgeCol = Colors::CYAN_BASE;
         } else {
             updateSub = std::string("Versão atual ") + Core::kAppVersionTag + " — verificar releases no GitHub";
         }
-        drawSettingAction(2, actionStartY + 2 * (btnH + btnGap), "Verificar Atualizações", updateSub, updateSubCol);
+        drawSettingAction(2, actionStartY + 2 * (btnH + btnGap), updateBadgeCol, "Verificar Atualizações", updateSub, updateSubCol);
 
-        // Coluna Direita: Diagnóstico / Sistema
+        Rect lerped = m_settingsFocusLerp.update(focusTarget);
+        m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
+        m_settingsPressFlash.tick();
+
+        // Coluna Direita: Diagnóstico / Sistema com micro-ícones
         m_display.drawRoundedRect(rightX, topY, rightW, contentH, radius, Colors::PANEL_BG);
         m_display.drawRoundedRectOutline(rightX, topY, rightW, contentH, radius, m_display.sMin1(1), Colors::DIVIDER);
 
@@ -503,26 +561,31 @@ namespace UI {
         m_display.drawRect(rightX + rPad, dy, rInnerW, m_display.sMin1(1), Colors::DIVIDER);
         dy += m_display.s(18);
 
-        auto drawDiagRow = [&](std::string_view label, std::string_view val, u32 col) {
-            m_display.drawText(rightX + rPad, dy, label, m_display.s(13), Colors::TEXT_MUTED);
+        int diagIcoSz = m_display.s(15);
+        int diagLblOffset = m_display.s(23);
+        auto drawDiagRow = [&](auto&& iconFn, u32 iconCol, std::string_view label, std::string_view val, u32 valCol) {
+            iconFn(m_display, rightX + rPad + diagIcoSz / 2, dy + m_display.s(8), diagIcoSz, iconCol);
+            m_display.drawText(rightX + rPad + diagLblOffset, dy, label, m_display.s(13), Colors::TEXT_MUTED);
             dy += m_display.s(20);
-            m_display.drawTextTruncated(rightX + rPad, dy, val, m_display.s(16), rInnerW, col);
+            m_display.drawTextTruncated(rightX + rPad, dy, val, m_display.s(16), rInnerW, valCol);
             dy += m_display.s(46);
         };
 
         std::string_view resStr = m_display.isDocked() ? "1080p Dock (1920x1080)" : "720p Portátil (1280x720)";
-        drawDiagRow("Resolução de Vídeo Atual", resStr, Colors::CYAN_BASE);
+        drawDiagRow([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawMonitor(d, cx, cy, sz, col); }, Colors::CYAN_BASE, "Resolução de Vídeo Atual", resStr, Colors::CYAN_BASE);
 
         bool rtcSane = Utils::TimeUtil::isTimestampSane(Utils::TimeUtil::getNowUtc());
         drawDiagRow(
+            [](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawClock(d, cx, cy, sz, col); },
+            rtcSane ? Colors::SUCCESS_TEXT : Colors::WARNING,
             "Trava Temporal RTC",
             rtcSane ? "Ativa (Relógio sincronizado)" : "Bloqueio preventivo (Relógio < 2025)",
             rtcSane ? Colors::SUCCESS_TEXT : Colors::WARNING
         );
 
-        drawDiagRow("Integridade de Dados", "Verificação CRC32 & Rollback transacional", Colors::TEXT_SECONDARY);
-        drawDiagRow("Estrutura na Nuvem", "PKZIP + Lockstep (Raiz + Snapshots)", Colors::TEXT_SECONDARY);
-        drawDiagRow("Versão do Software", Core::kAppVersionTag, Colors::TEXT_PRIMARY);
+        drawDiagRow([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawShieldCheck(d, cx, cy, sz, col); }, Colors::SUCCESS_TEXT, "Integridade de Dados", "Verificação CRC32 & Rollback transacional", Colors::TEXT_SECONDARY);
+        drawDiagRow([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawLayers(d, cx, cy, sz, col); }, Colors::TEXT_MUTED, "Estrutura na Nuvem", "PKZIP + Lockstep (Raiz + Snapshots)", Colors::TEXT_SECONDARY);
+        drawDiagRow([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawTagVersion(d, cx, cy, sz, col); }, Colors::TEXT_MUTED, "Versão do Software", Core::kAppVersionTag, Colors::TEXT_PRIMARY);
 
         static constexpr FooterPrompt kPrompts[] = {
             {"B", "Voltar", 0},
@@ -546,8 +609,8 @@ namespace UI {
         m_display.drawRoundedRect(modalX, modalY, modalW, modalH, radius, Colors::MODAL_BG);
         m_display.drawRoundedRectOutline(modalX, modalY, modalW, modalH, radius, m_display.sMin1(1), Colors::DIVIDER);
 
-        m_display.drawGoogleDriveIcon(modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(24));
-        m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), "Vincular Conta Google", m_display.s(22), Colors::TEXT_PRIMARY);
+        Icons::drawGoogleDrive(m_display, modalX + padX + m_display.s(13), modalY + m_display.s(32), m_display.s(26));
+        m_display.drawText(modalX + padX + m_display.s(38), modalY + m_display.s(20), "Vincular Conta Google", m_display.s(22), Colors::TEXT_PRIMARY);
         m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
         int footerLineY = modalY + modalH - m_display.s(56);
@@ -579,9 +642,9 @@ namespace UI {
             m_display.drawTextTruncated(modalX + padX + m_display.s(16), boxY + m_display.s(26), errMsg, m_display.s(15), innerW - m_display.s(32), Colors::WARNING);
 
             m_display.drawText(modalX + padX, modalY + m_display.s(220), "Verifique:", m_display.s(15), Colors::TEXT_PRIMARY);
-            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(248), "• Arquivo sdmc:/config/gdrive-sync/config.json possui client_id válido", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
-            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(272), "• Conexão Wi-Fi ativa e relógio do Switch ajustado", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
-            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(296), "• Client ID do tipo TVs e dispositivos de entrada limitada", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
+            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(248), "Arquivo sdmc:/config/gdrive-sync/config.json possui client_id válido", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
+            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(272), "Conexão Wi-Fi ativa e relógio do Switch ajustado", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
+            m_display.drawTextTruncated(modalX + padX + m_display.s(8), modalY + m_display.s(296), "Client ID do tipo TVs e dispositivos de entrada limitada", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             int nextX = drawModalRightPrompt(modalX + modalW - padX, "B", "Fechar", Colors::TEXT_PRIMARY);
@@ -606,7 +669,9 @@ namespace UI {
         int codeX = modalX + (modalW - codeW) / 2;
         m_display.drawText(codeX, codeBoxY + (codeBoxH - codeH) / 2 - m_display.sMin1(2), code, codeH, Colors::WARNING);
 
-        m_display.drawText(modalX + padX, modalY + m_display.s(292), "Aguardando confirmação remota da conta no navegador...", m_display.s(14), Colors::TEXT_MUTED);
+        int waitIcoSz = m_display.s(14);
+        Icons::drawClock(m_display, modalX + padX + waitIcoSz / 2, modalY + m_display.s(300), waitIcoSz, Colors::TEXT_MUTED);
+        m_display.drawText(modalX + padX + waitIcoSz + m_display.s(8), modalY + m_display.s(292), "Aguardando confirmação remota da conta no navegador...", m_display.s(14), Colors::TEXT_MUTED);
 
         m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
         int nextX = drawModalRightPrompt(modalX + modalW - padX, "B", "Cancelar", Colors::TEXT_PRIMARY);
@@ -644,7 +709,8 @@ namespace UI {
 
         bool running = m_engine.isRunning();
         if (running) {
-            m_display.drawText(modalX + padX, modalY + m_display.s(20), "Sincronização em Andamento", m_display.s(22), Colors::TEXT_PRIMARY);
+            Icons::drawRefreshCircular(m_display, modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(22), Colors::CYAN_BASE);
+            m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), "Sincronização em Andamento", m_display.s(22), Colors::TEXT_PRIMARY);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(92), m_engine.getCurrentGame(), m_display.s(20), innerW, Colors::CYAN_BASE);
@@ -654,15 +720,8 @@ namespace UI {
             int barY = modalY + m_display.s(186);
             int barW = innerW;
             int barH = m_display.s(16);
-            int barR = m_display.s(6);
-
-            m_display.drawRoundedRect(barX, barY, barW, barH, barR, Colors::PANEL_BG);
-            m_display.drawRoundedRectOutline(barX, barY, barW, barH, barR, m_display.sMin1(1), Colors::DIVIDER);
             float p = std::clamp(m_engine.getProgress(), 0.0f, 1.0f);
-            int fillW = static_cast<int>(static_cast<float>(barW) * p);
-            if (fillW > 0) {
-                m_display.drawRoundedRect(barX, barY, std::max(barH, fillW), barH, barR, Colors::CYAN_BASE);
-            }
+            m_display.drawProgressBarWithShimmer(barX, barY, barW, barH, m_display.s(6), p, Colors::CYAN_BASE);
 
             char pctBuf[16];
             std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(p * 100.0f));
@@ -676,37 +735,62 @@ namespace UI {
             auto summary = m_engine.getSummary();
             std::string title = summary.success ? "Operação Concluída com Sucesso!" : "Operação Concluída com Avisos";
             u32 titleColor = summary.success ? Colors::SUCCESS_TEXT : Colors::WARNING;
-            m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(20), title, m_display.s(22), innerW, titleColor);
+            u32 badgeColor = summary.success ? Colors::SUCCESS_ICON : Colors::WARNING;
+
+            int badgeR = m_display.s(16);
+            int badgeCx = modalX + padX + badgeR;
+            int badgeCy = modalY + m_display.s(32);
+            m_display.drawAACircle(static_cast<float>(badgeCx), static_cast<float>(badgeCy), static_cast<float>(badgeR), withAlpha(badgeColor, 42));
+            if (summary.success) {
+                Icons::drawCheckCircle(m_display, badgeCx, badgeCy, m_display.s(20), Colors::SUCCESS_TEXT);
+            } else {
+                Icons::drawWarningTriangle(m_display, badgeCx, badgeCy, m_display.s(20), Colors::WARNING);
+            }
+
+            int titleX = badgeCx + badgeR + m_display.s(14);
+            m_display.drawTextTruncated(titleX, modalY + m_display.s(20), title, m_display.s(22), modalX + modalW - padX - titleX, titleColor);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
             int statY = modalY + m_display.s(88);
             m_display.drawText(modalX + padX, statY, "Resumo da Operação:", m_display.s(16), Colors::WARNING);
-            statY += m_display.s(30);
+            statY += m_display.s(32);
 
+            int stIcoSz = m_display.s(15);
+            int stTextOffset = m_display.s(24);
             char sBuf[128];
-            std::snprintf(sBuf, sizeof(sBuf), "• Concluídos com sucesso: %d", summary.successCount);
-            m_display.drawTextTruncated(modalX + padX + m_display.s(12), statY, sBuf, m_display.s(16), innerW - m_display.s(12), Colors::SUCCESS_TEXT);
-            statY += m_display.s(28);
 
-            std::snprintf(sBuf, sizeof(sBuf), "• Falhas ou erros: %d", summary.failCount);
-            m_display.drawTextTruncated(modalX + padX + m_display.s(12), statY, sBuf, m_display.s(16), innerW - m_display.s(12), summary.failCount == 0 ? Colors::TEXT_SECONDARY : Colors::ERROR);
-            statY += m_display.s(28);
+            std::snprintf(sBuf, sizeof(sBuf), "Concluídos com sucesso: %d", summary.successCount);
+            Icons::drawCheckCircle(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::SUCCESS_TEXT);
+            m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, Colors::SUCCESS_TEXT);
+            statY += m_display.s(29);
+
+            std::snprintf(sBuf, sizeof(sBuf), "Falhas ou erros: %d", summary.failCount);
+            u32 failCol = (summary.failCount == 0) ? Colors::TEXT_SECONDARY : Colors::ERROR;
+            Icons::drawWarningTriangle(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, (summary.failCount == 0) ? Colors::TEXT_MUTED : Colors::ERROR);
+            m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, failCol);
+            statY += m_display.s(29);
 
             if (!summary.logMessages.empty()) {
-                m_display.drawTextTruncated(modalX + padX + m_display.s(12), statY, "• " + summary.logMessages.back(), m_display.s(15), innerW - m_display.s(12), Colors::ACTION_CLOUD);
-                statY += m_display.s(28);
+                Icons::drawFolder(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::ACTION_CLOUD);
+                m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, summary.logMessages.back(), m_display.s(15), innerW - stTextOffset, Colors::ACTION_CLOUD);
             }
 
-            int techBoxY = std::max(statY + m_display.s(10), footerLineY - m_display.s(76));
+            int techBoxY = std::max(statY + m_display.s(42), footerLineY - m_display.s(76));
             int techBoxH = m_display.s(56);
             m_display.drawRoundedRect(modalX + padX, techBoxY, innerW, techBoxH, m_display.s(8), Colors::PANEL_BG);
             m_display.drawRoundedRectOutline(modalX + padX, techBoxY, innerW, techBoxH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+
+            int shieldSz = m_display.s(18);
+            int shieldCx = modalX + padX + m_display.s(24);
+            int shieldCy = techBoxY + techBoxH / 2;
+            Icons::drawShieldCheck(m_display, shieldCx, shieldCy, shieldSz, Colors::SUCCESS_TEXT);
+            int techTxtX = shieldCx + shieldSz / 2 + m_display.s(12);
             m_display.drawTextTruncated(
-                modalX + padX + m_display.s(16),
+                techTxtX,
                 techBoxY + m_display.s(19),
                 "Integridade verificada via Checksum CRC32, trava RTC e backup preventivo em SDMC.",
                 m_display.s(14),
-                innerW - m_display.s(32),
+                (modalX + padX + innerW - m_display.s(16)) - techTxtX,
                 Colors::TEXT_MUTED
             );
 
@@ -733,32 +817,40 @@ namespace UI {
         m_display.drawText(modalX + padX, modalY + m_display.s(45), "Google Drive Cloud Save para Nintendo Switch", m_display.s(13), Colors::CYAN_BASE);
         m_display.drawRect(modalX + padX, modalY + m_display.s(68), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
-        int curY = modalY + m_display.s(88);
-        int lineW = innerW - m_display.s(12);
+        int curY = modalY + m_display.s(86);
+        int secIcoSz = m_display.s(16);
+        int secTextX = modalX + padX + secIcoSz + m_display.s(8);
+        int bulletX = modalX + padX + m_display.s(24);
+        int lineW = modalX + modalW - padX - bulletX;
 
-        m_display.drawText(modalX + padX, curY, "Como Funciona a Sincronização:", m_display.s(16), Colors::WARNING);
-        curY += m_display.s(26);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Sincronização sob demanda: execute backup completo ou individual por jogo.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
-        curY += m_display.s(24);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Restauração seletiva: compare data e tamanho (Drive vs. Local) antes de aplicar.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
-        curY += m_display.s(24);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Saves compactados em PKZIP e validados por CRC32 bloco a bloco.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
+        auto drawSectionTitle = [&](auto&& iconFn, std::string_view secTitle) {
+            iconFn(m_display, modalX + padX + secIcoSz / 2, curY + m_display.s(9), secIcoSz, Colors::WARNING);
+            m_display.drawText(secTextX, curY, secTitle, m_display.s(16), Colors::WARNING);
+            curY += m_display.s(26);
+        };
 
-        curY += m_display.s(36);
-        m_display.drawText(modalX + padX, curY, "Requisitos & Proteção de Dados:", m_display.s(16), Colors::WARNING);
-        curY += m_display.s(26);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Credenciais OAuth 2.0 armazenadas em sdmc:/config/gdrive-sync/config.json.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
-        curY += m_display.s(24);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Backup preventivo local gerado automaticamente antes de sobrescrever save:/.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
-        curY += m_display.s(24);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• Rollback automático e trava RTC contra substituição com relógio descalibrado.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
+        auto drawBulletLine = [&](std::string_view text) {
+            int dotR = std::max(2, m_display.s(2));
+            m_display.fillCircle(bulletX - m_display.s(10), curY + m_display.s(8), dotR, Colors::TEXT_MUTED);
+            m_display.drawTextTruncated(bulletX, curY, text, m_display.s(14), lineW, Colors::TEXT_SECONDARY);
+            curY += m_display.s(24);
+        };
 
-        curY += m_display.s(36);
-        m_display.drawText(modalX + padX, curY, "Controles & Tela de Toque:", m_display.s(16), Colors::WARNING);
-        curY += m_display.s(26);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• [Touchscreen]: Toque diretamente nos cards, miniaturas e rodapé em qualquer tela.", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
-        curY += m_display.s(24);
-        m_display.drawTextTruncated(modalX + padX + m_display.s(12), curY, "• [D-Pad / Analógico]: Navegar   |   [A]: Confirmar   |   [B]: Voltar   |   [-]: Config   |   [+]: Sair", m_display.s(14), lineW, Colors::TEXT_SECONDARY);
+        drawSectionTitle([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawCloudCheck(d, cx, cy, sz, col); }, "Como Funciona a Sincronização");
+        drawBulletLine("Sincronização sob demanda: execute backup completo ou individual por jogo.");
+        drawBulletLine("Restauração seletiva: compare data e tamanho (Drive vs. Local) antes de aplicar.");
+        drawBulletLine("Saves compactados em PKZIP e validados por CRC32 bloco a bloco.");
+
+        curY += m_display.s(14);
+        drawSectionTitle([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawShieldCheck(d, cx, cy, sz, col); }, "Requisitos & Proteção de Dados");
+        drawBulletLine("Credenciais OAuth 2.0 armazenadas em sdmc:/config/gdrive-sync/config.json.");
+        drawBulletLine("Backup preventivo local gerado automaticamente antes de sobrescrever save:/.");
+        drawBulletLine("Rollback automático e trava RTC contra substituição com relógio descalibrado.");
+
+        curY += m_display.s(14);
+        drawSectionTitle([](Display& d, int cx, int cy, int sz, u32 col) { Icons::drawGamepad(d, cx, cy, sz, col, Colors::MODAL_BG); }, "Controles & Tela de Toque");
+        drawBulletLine("[Touchscreen]: Toque diretamente nos cards, miniaturas e rodapé em qualquer tela.");
+        drawBulletLine("[D-Pad / Analógico]: Navegar   |   [A]: Confirmar   |   [B]: Voltar   |   [-]: Config   |   [+]: Sair");
 
         int footerLineY = modalY + modalH - m_display.s(56);
         int footerCenterY = modalY + modalH - m_display.s(28);
@@ -810,33 +902,65 @@ namespace UI {
         m_updateSecondaryBtn = Rect{};
 
         if (upd.state == Network::UpdateState::CHECKING) {
-            m_display.drawText(modalX + padX, modalY + m_display.s(20), "Verificar Atualizações", m_display.s(22), Colors::TEXT_PRIMARY);
+            Icons::drawRefreshCircular(m_display, modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(22), Colors::CYAN_BASE);
+            m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), "Verificar Atualizações", m_display.s(22), Colors::TEXT_PRIMARY);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(110), "Consultando GitHub Releases...", m_display.s(18), innerW, Colors::CYAN_BASE);
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(144), "Buscando última versão estável em Lacas0010/switch-gdrive-cloud-save", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
 
-            int barX = modalX + padX;
-            int barY = modalY + m_display.s(206);
-            int barH = m_display.s(12);
-            int barR = m_display.s(6);
-            m_display.drawRoundedRect(barX, barY, innerW, barH, barR, Colors::PANEL_BG);
-            m_display.drawRoundedRectOutline(barX, barY, innerW, barH, barR, m_display.sMin1(1), Colors::DIVIDER);
-            m_display.drawRoundedRect(barX, barY, innerW / 3, barH, barR, m_display.getFocusPulseColor());
+            m_display.drawProgressBarWithShimmer(modalX + padX, modalY + m_display.s(206), innerW, m_display.s(14), m_display.s(6), 0.35f, Colors::CYAN_BASE);
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             drawRightPrompt(modalX + modalW - padX, "B", "Cancelar", Colors::TEXT_PRIMARY);
         } else if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
-            m_display.drawText(modalX + padX, modalY + m_display.s(20), "Atualização Disponível", m_display.s(22), Colors::TEXT_PRIMARY);
+            // Badge ciano PackageUpdate ao lado de Atualização Disponível
+            int pkgBox = m_display.s(34);
+            int pkgY = modalY + m_display.s(15);
+            m_display.drawAARoundedBox(
+                static_cast<float>(modalX + padX), static_cast<float>(pkgY),
+                static_cast<float>(pkgBox), static_cast<float>(pkgBox),
+                static_cast<float>(m_display.s(8)), withAlpha(Colors::CYAN_BASE, 36)
+            );
+            Icons::drawPackageUpdate(m_display, modalX + padX + pkgBox / 2, pkgY + pkgBox / 2, m_display.s(20), Colors::CYAN_BASE);
+            m_display.drawText(modalX + padX + pkgBox + m_display.s(12), modalY + m_display.s(20), "Atualização Disponível", m_display.s(22), Colors::TEXT_PRIMARY);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
-            std::string versionCmp = std::string(Core::kAppVersionTag) + "  ->  " + upd.release.tagName;
+            // Pílulas vAtual -> vNova com seta vetorial ArrowRight
+            int rowY = modalY + m_display.s(82);
+            int vFontH = m_display.s(15);
+            int vPillH = m_display.s(28);
+            int vPadX = m_display.s(12);
+
+            std::string curTag(Core::kAppVersionTag);
+            int curW = m_display.getFont().measureTextWidth(curTag, vFontH) + 2 * vPadX;
+            m_display.drawRoundedRect(modalX + padX, rowY, curW, vPillH, m_display.s(6), Colors::PANEL_BG);
+            m_display.drawRoundedRectOutline(modalX + padX, rowY, curW, vPillH, m_display.s(6), m_display.sMin1(1), Colors::DIVIDER);
+            m_display.drawText(modalX + padX + vPadX, rowY + (vPillH - vFontH) / 2 - m_display.sMin1(1), curTag, vFontH, Colors::TEXT_SECONDARY);
+
+            int arrowSz = m_display.s(18);
+            int arrowCx = modalX + padX + curW + m_display.s(16) + arrowSz / 2;
+            Icons::drawArrowRight(m_display, arrowCx, rowY + vPillH / 2, arrowSz, Colors::CYAN_BASE);
+
+            int newX = arrowCx + arrowSz / 2 + m_display.s(16);
+            int newW = m_display.getFont().measureTextWidth(upd.release.tagName, vFontH) + 2 * vPadX;
+            m_display.drawAARoundedBox(
+                static_cast<float>(newX), static_cast<float>(rowY),
+                static_cast<float>(newW), static_cast<float>(vPillH),
+                static_cast<float>(m_display.s(6)), withAlpha(Colors::CYAN_BASE, 36)
+            );
+            m_display.drawAARoundedBoxOutline(
+                static_cast<float>(newX), static_cast<float>(rowY),
+                static_cast<float>(newW), static_cast<float>(vPillH),
+                static_cast<float>(m_display.s(6)), static_cast<float>(m_display.sMin1(1)),
+                withAlpha(Colors::CYAN_BASE, 128)
+            );
+            m_display.drawText(newX + vPadX, rowY + (vPillH - vFontH) / 2 - m_display.sMin1(1), upd.release.tagName, vFontH, Colors::CYAN_BRIGHT);
+
             std::string sizeStr = "Tamanho: " + Network::Updater::formatByteSize(upd.release.assetSize);
             int sizeH = m_display.s(15);
             int sizeW = m_display.getFont().measureTextWidth(sizeStr, sizeH);
-
-            m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(86), versionCmp, m_display.s(20), innerW - sizeW - m_display.s(16), Colors::CYAN_BASE);
-            m_display.drawText(modalX + modalW - padX - sizeW, modalY + m_display.s(90), sizeStr, sizeH, Colors::TEXT_SECONDARY);
+            m_display.drawText(modalX + modalW - padX - sizeW, rowY + m_display.s(6), sizeStr, sizeH, Colors::TEXT_SECONDARY);
 
             int notesY = modalY + m_display.s(126);
             int notesH = m_display.s(162);
@@ -875,31 +999,51 @@ namespace UI {
                 }
             }
 
-            // Botões navegáveis (D-Pad + Touchscreen)
+            // Botões navegáveis (D-Pad + Touchscreen) com FocusLerp e CloudDownload
             int btnY = modalY + m_display.s(310);
             int btnH = m_display.s(48);
-            int primW = m_display.s(220);
-            int secW = m_display.s(180);
+            int primW = m_display.s(226);
+            int secW = m_display.s(176);
             int btnGap = m_display.s(16);
 
             m_updatePrimaryBtn = Rect{modalX + modalW - padX - primW, btnY, primW, btnH};
             m_updateSecondaryBtn = Rect{m_updatePrimaryBtn.x - btnGap - secW, btnY, secW, btnH};
 
-            auto drawModalActionBtn = [&](const Rect& r, std::string_view lbl, bool primaryStyle, bool focused) {
+            auto drawModalActionBtn = [&](const Rect& r, int btnId, std::string_view lbl, bool primaryStyle, bool focused) {
                 u32 bg = focused ? (primaryStyle ? Colors::CYAN_BASE : Colors::CARD_FOCUS) : Colors::CARD_IDLE;
                 u32 fg = (focused && primaryStyle) ? Colors::TEXT_DARK : Colors::TEXT_PRIMARY;
                 m_display.drawRoundedRect(r.x, r.y, r.w, r.h, m_display.s(8), bg);
                 m_display.drawRoundedRectOutline(r.x, r.y, r.w, r.h, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+                u8 flashA = m_updatePressFlash.alphaFor(btnId);
+                if (flashA > 0) {
+                    m_display.drawAARoundedBox(
+                        static_cast<float>(r.x), static_cast<float>(r.y),
+                        static_cast<float>(r.w), static_cast<float>(r.h),
+                        static_cast<float>(m_display.s(8)), withAlpha(Colors::TEXT_PRIMARY, flashA)
+                    );
+                }
+
                 int lblH = m_display.s(16);
                 int lblW = m_display.getFont().measureTextWidth(lbl, lblH);
-                m_display.drawText(r.x + (r.w - lblW) / 2, r.y + (r.h - lblH) / 2 - m_display.sMin1(1), lbl, lblH, fg);
-                if (focused) {
-                    m_display.drawFocusBorder(r.x, r.y, r.w, r.h, m_display.s(8));
+                if (primaryStyle) {
+                    int icoSz = m_display.s(17);
+                    int icoGap = m_display.s(8);
+                    int totW = icoSz + icoGap + lblW;
+                    int cx = r.x + (r.w - totW) / 2;
+                    Icons::drawCloudDownload(m_display, cx + icoSz / 2, r.y + r.h / 2, icoSz, fg, bg);
+                    m_display.drawText(cx + icoSz + icoGap, r.y + (r.h - lblH) / 2 - m_display.sMin1(1), lbl, lblH, fg);
+                } else {
+                    m_display.drawText(r.x + (r.w - lblW) / 2, r.y + (r.h - lblH) / 2 - m_display.sMin1(1), lbl, lblH, fg);
                 }
             };
 
-            drawModalActionBtn(m_updateSecondaryBtn, "Agora Não", false, m_updateModalFocus == 1);
-            drawModalActionBtn(m_updatePrimaryBtn, "Atualizar Agora", true, m_updateModalFocus == 0);
+            drawModalActionBtn(m_updateSecondaryBtn, 1, "Agora Não", false, m_updateModalFocus == 1);
+            drawModalActionBtn(m_updatePrimaryBtn, 0, "Atualizar Agora", true, m_updateModalFocus == 0);
+
+            Rect focusTarget = (m_updateModalFocus == 0) ? m_updatePrimaryBtn : m_updateSecondaryBtn;
+            Rect lerped = m_updateFocusLerp.update(focusTarget);
+            m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, m_display.s(8));
+            m_updatePressFlash.tick();
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             int nextX = drawRightPrompt(modalX + modalW - padX, "A", "Atualizar Agora", Colors::TEXT_PRIMARY);
@@ -907,7 +1051,8 @@ namespace UI {
         } else if (upd.state == Network::UpdateState::DOWNLOADING ||
                    upd.state == Network::UpdateState::VALIDATING ||
                    upd.state == Network::UpdateState::APPLYING) {
-            m_display.drawText(modalX + padX, modalY + m_display.s(20), "Atualizando Aplicativo", m_display.s(22), Colors::TEXT_PRIMARY);
+            Icons::drawCloudDownload(m_display, modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(22), Colors::CYAN_BASE, Colors::MODAL_BG);
+            m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), "Atualizando Aplicativo", m_display.s(22), Colors::TEXT_PRIMARY);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
             std::string stageText;
@@ -934,15 +1079,7 @@ namespace UI {
 
             int barX = modalX + padX;
             int barY = modalY + m_display.s(204);
-            int barH = m_display.s(16);
-            int barR = m_display.s(6);
-
-            m_display.drawRoundedRect(barX, barY, innerW, barH, barR, Colors::PANEL_BG);
-            m_display.drawRoundedRectOutline(barX, barY, innerW, barH, barR, m_display.sMin1(1), Colors::DIVIDER);
-            int fillW = static_cast<int>(static_cast<float>(innerW) * frac);
-            if (fillW > 0) {
-                m_display.drawRoundedRect(barX, barY, std::max(barH, fillW), barH, barR, Colors::CYAN_BASE);
-            }
+            m_display.drawProgressBarWithShimmer(barX, barY, innerW, m_display.s(16), m_display.s(6), frac, Colors::CYAN_BASE);
 
             char pctBuf[16];
             std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(frac * 100.0f));
@@ -955,7 +1092,6 @@ namespace UI {
                 drawRightPrompt(modalX + modalW - padX, "B", "Cancelar", Colors::TEXT_PRIMARY);
             }
         } else {
-            // UP_TO_DATE, COMPLETED_MANUAL_RESTART, CANCELLED, FAILED
             std::string title = "Atualização";
             std::string detail = upd.statusDetail;
             u32 titleCol = Colors::TEXT_PRIMARY;
@@ -978,7 +1114,13 @@ namespace UI {
                 boxBorder = Colors::ERROR;
             }
 
-            m_display.drawText(modalX + padX, modalY + m_display.s(20), title, m_display.s(22), titleCol);
+            if (upd.state == Network::UpdateState::UP_TO_DATE || upd.state == Network::UpdateState::COMPLETED_MANUAL_RESTART) {
+                Icons::drawCheckCircle(m_display, modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(22), titleCol);
+            } else {
+                Icons::drawWarningTriangle(m_display, modalX + padX + m_display.s(12), modalY + m_display.s(32), m_display.s(22), titleCol);
+            }
+
+            m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), title, m_display.s(22), titleCol);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
             int boxY = modalY + m_display.s(98);
