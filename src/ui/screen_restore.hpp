@@ -3,11 +3,12 @@
 #include "texture_cache.hpp"
 #include "../storage/save_manager.hpp"
 #include "../network/drive_client.hpp"
-#include <vector>
-#include <string>
-#include <thread>
+#include <array>
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace UI {
 
@@ -36,6 +37,7 @@ namespace UI {
         );
         ~ScreenRestore();
 
+        void setPreferredTitleId(u64 titleId) noexcept;
         void refreshAsync();
         void poll();
         void handleInput(u64 kDown);
@@ -60,10 +62,14 @@ namespace UI {
         std::string m_errorMessage;
         int m_selectedIndex;
         int m_scrollOffset;
+        u64 m_preferredTitleId;
 
         std::thread m_fetchThread;
         std::atomic<bool> m_loading;
         std::atomic<bool> m_cancelFetch;
+
+        std::array<FooterHitBox, 5> m_footerHits{};
+        size_t m_footerHitCount;
     };
 
 } // namespace UI

@@ -1,7 +1,7 @@
 #include "screen_restore.hpp"
 #include "../utils/time_util.hpp"
-#include <cstdio>
 #include <algorithm>
+#include <cstdio>
 #include <unordered_map>
 
 namespace UI {
@@ -17,14 +17,21 @@ namespace UI {
         m_client(client),
         m_selectedIndex(0),
         m_scrollOffset(0),
+        m_preferredTitleId(0),
         m_loading(false),
-        m_cancelFetch(false) {}
+        m_cancelFetch(false),
+        m_footerHitCount(0) {}
 
     ScreenRestore::~ScreenRestore() {
         m_cancelFetch.store(true, std::memory_order_relaxed);
         if (m_fetchThread.joinable()) {
             m_fetchThread.join();
         }
+    }
+
+    void ScreenRestore::setPreferredTitleId(u64 titleId) noexcept {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_preferredTitleId = titleId;
     }
 
     void ScreenRestore::poll() {
@@ -64,7 +71,7 @@ namespace UI {
 
         for (const auto& df : driveFiles) {
             if (m_cancelFetch.load(std::memory_order_relaxed)) break;
-            if (df.titleId == 0) continue; // Ignora pastas ou arquivos sem TitleID
+            if (df.titleId == 0) continue;
 
             RestoreCandidate cand;
             cand.driveFile = df;
@@ -86,7 +93,6 @@ namespace UI {
             built.push_back(std::move(cand));
         }
 
-        // Ordena por data de modificação na nuvem (mais recentes primeiro)
         std::sort(built.begin(), built.end(), [](const RestoreCandidate& a, const RestoreCandidate& b) {
             return a.driveFile.modifiedTime > b.driveFile.modifiedTime;
         });
@@ -97,6 +103,23 @@ namespace UI {
             if (!err.empty() && m_candidates.empty()) {
                 m_errorMessage = err;
             }
+
+            static constexpr int kMaxVisible = 5;
+            if (m_preferredTitleId != 0) {
+                for (size_t i = 0; i < m_candidates.size(); ++i) {
+                    if (m_candidates[i].driveFile.titleId == m_preferredTitleId) {
+                        m_selectedIndex = static_cast<int>(i);
+                        if (m_selectedIndex >= kMaxVisible) {
+                            m_scrollOffset = m_selectedIndex - kMaxVisible + 1;
+                        } else {
+                            m_scrollOffset = 0;
+                        }
+                        break;
+                    }
+                }
+                m_preferredTitleId = 0;
+            }
+
             if (m_selectedIndex >= static_cast<int>(m_candidates.size())) {
                 m_selectedIndex = std::max(0, static_cast<int>(m_candidates.size()) - 1);
             }
@@ -140,11 +163,11 @@ namespace UI {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_candidates.empty()) return;
 
-        int maxVisible = 5;
+        static constexpr int kMaxVisible = 5;
         if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
             if (m_selectedIndex + 1 < static_cast<int>(m_candidates.size())) {
                 m_selectedIndex++;
-                if (m_selectedIndex - m_scrollOffset >= maxVisible) {
+                if (m_selectedIndex - m_scrollOffset >= kMaxVisible) {
                     m_scrollOffset++;
                 }
             }
@@ -164,49 +187,49 @@ namespace UI {
     RestoreTouchAction ScreenRestore::handleTouch(const TouchEvent& touch) {
         if (!touch.tapped) return RestoreTouchAction::NONE;
 
-        int dispW = static_cast<int>(m_display.getWidth());
-        int dispH = static_cast<int>(m_display.getHeight());
-        int footerY = dispH - 48;
-
-        // Toque no rodapé
-        if (touch.y >= footerY) {
-            if (touch.x < 260) return RestoreTouchAction::RESTORE_SELECTED;
-            if (touch.x < 500) return RestoreTouchAction::RESTORE_ALL;
-            if (touch.x < 700) return RestoreTouchAction::REFRESH;
-            return RestoreTouchAction::BACK;
+        for (size_t i = 0; i < m_footerHitCount; ++i) {
+            if (m_footerHits[i].bounds.contains(touch.x, touch.y)) {
+                return static_cast<RestoreTouchAction>(m_footerHits[i].actionId);
+            }
         }
 
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_candidates.empty()) return RestoreTouchAction::NONE;
 
-        // Botões de scroll ▲ / ▼ no canto direito
-        int scrollBtnX = dispW - 64;
-        if (touch.x >= scrollBtnX && touch.x <= dispW - 12) {
-            if (touch.y >= 88 && touch.y <= 148) {
+        int dispW = static_cast<int>(m_display.getWidth());
+        int dispH = static_cast<int>(m_display.getHeight());
+        int footerY = dispH - m_display.s(56);
+        static constexpr int kMaxVisible = 5;
+        bool hasScroll = (static_cast<int>(m_candidates.size()) > kMaxVisible);
+
+        if (hasScroll) {
+            int scrollX = dispW - m_display.s(76);
+            Rect upRect{scrollX, m_display.s(82), m_display.s(46), m_display.s(54)};
+            Rect downRect{scrollX, footerY - m_display.s(72), m_display.s(46), m_display.s(54)};
+            if (upRect.contains(touch.x, touch.y)) {
                 if (m_scrollOffset > 0) m_scrollOffset--;
                 if (m_selectedIndex > 0) m_selectedIndex--;
                 return RestoreTouchAction::NONE;
             }
-            if (touch.y >= footerY - 72 && touch.y <= footerY - 12) {
+            if (downRect.contains(touch.x, touch.y)) {
                 if (m_selectedIndex + 1 < static_cast<int>(m_candidates.size())) m_selectedIndex++;
-                if (m_scrollOffset + 5 < static_cast<int>(m_candidates.size())) m_scrollOffset++;
+                if (m_scrollOffset + kMaxVisible < static_cast<int>(m_candidates.size())) m_scrollOffset++;
                 return RestoreTouchAction::NONE;
             }
         }
 
-        // Lista de cards
-        int startX = 36;
-        int startY = 82;
-        int cardW = dispW - 112;
-        int cardH = 98;
-        int spacing = 12;
-        int maxVisible = 5;
+        int startX = m_display.s(30);
+        int startY = m_display.s(82);
+        int cardW = hasScroll ? (dispW - m_display.s(124)) : (dispW - 2 * startX);
+        int cardH = m_display.s(98);
+        int spacing = m_display.s(12);
 
-        int endIndex = std::min(static_cast<int>(m_candidates.size()), m_scrollOffset + maxVisible);
+        int endIndex = std::min(static_cast<int>(m_candidates.size()), m_scrollOffset + kMaxVisible);
         for (int i = m_scrollOffset; i < endIndex; ++i) {
             int y = startY + (i - m_scrollOffset) * (cardH + spacing);
-            if (touch.x >= startX && touch.x <= startX + cardW && touch.y >= y && touch.y <= y + cardH) {
-                int btnX = startX + cardW - 156;
+            Rect cardRect{startX, y, cardW, cardH};
+            if (cardRect.contains(touch.x, touch.y)) {
+                int btnX = startX + cardW - m_display.s(164);
                 bool hitRestoreBtn = (touch.x >= btnX);
                 bool wasAlreadySelected = (m_selectedIndex == i);
                 m_selectedIndex = i;
@@ -223,12 +246,15 @@ namespace UI {
     void ScreenRestore::render() {
         int dispW = static_cast<int>(m_display.getWidth());
         int dispH = static_cast<int>(m_display.getHeight());
+        int marginX = m_display.s(30);
+        int headerH = m_display.s(64);
+        int footerY = dispH - m_display.s(56);
 
-        m_display.drawRect(0, 0, dispW, dispH, Colors::BG_DARK_TOP);
+        m_display.drawRect(0, 0, dispW, dispH, Colors::CANVAS_BG);
 
-        // Cabeçalho
-        m_display.drawRect(0, 0, dispW, 64, Colors::HEADER_BG);
-        m_display.drawText(36, 18, "Restaurar da Nuvem — Escolha por Jogo", 24, Colors::TEXT_PRIMARY);
+        // Cabeçalho Horizon OS
+        m_display.drawRoundedRect(marginX, m_display.s(17), m_display.s(4), m_display.s(30), m_display.s(2), Colors::CYAN_BASE);
+        m_display.drawText(marginX + m_display.s(14), m_display.s(18), "Restaurar da Nuvem", m_display.s(24), Colors::TEXT_PRIMARY);
 
         bool loading = m_loading.load(std::memory_order_relaxed);
         std::vector<RestoreCandidate> snapshot;
@@ -245,119 +271,141 @@ namespace UI {
 
         char countBuf[48];
         if (loading) {
-            std::snprintf(countBuf, sizeof(countBuf), "Carregando Drive...");
+            std::snprintf(countBuf, sizeof(countBuf), "Consultando Drive...");
+        } else if (snapshot.size() == 1) {
+            std::snprintf(countBuf, sizeof(countBuf), "1 save no Drive");
         } else {
-            std::snprintf(countBuf, sizeof(countBuf), "%zu Saves no Drive", snapshot.size());
+            std::snprintf(countBuf, sizeof(countBuf), "%zu saves no Drive", snapshot.size());
         }
-        int countW = m_display.getFont().measureTextWidth(countBuf, 18);
-        m_display.drawText(dispW - countW - 36, 22, countBuf, 18, Colors::JOYCON_CYAN);
-        m_display.drawRect(0, 63, dispW, 1, Colors::CARD_OUTLINE);
+        int countH = m_display.s(16);
+        int countW = m_display.getFont().measureTextWidth(countBuf, countH);
+        m_display.drawText(dispW - m_display.s(36) - countW, m_display.s(23), countBuf, countH, loading ? Colors::CYAN_BRIGHT : Colors::TEXT_MUTED);
+        m_display.drawRect(marginX, headerH - m_display.sMin1(1), dispW - 2 * marginX, m_display.sMin1(1), Colors::DIVIDER);
 
-        int startX = 36;
-        int startY = 82;
-        int cardW = dispW - 112;
-        int cardH = 98;
-        int spacing = 12;
-        int maxVisible = 5;
+        static constexpr int kMaxVisible = 5;
+        bool hasScroll = (static_cast<int>(snapshot.size()) > kMaxVisible);
+        int startX = marginX;
+        int startY = m_display.s(82);
+        int cardW = hasScroll ? (dispW - m_display.s(124)) : (dispW - 2 * marginX);
+        int cardH = m_display.s(98);
+        int spacing = m_display.s(12);
+        int radius = m_display.s(10);
 
         if (loading && snapshot.empty()) {
-            m_display.drawText(startX, startY + 40, "Consultando saves no Google Drive e comparando com o Switch...", 20, Colors::JOYCON_CYAN);
-            m_display.drawText(startX, startY + 76, "Aguarde alguns segundos.", 16, Colors::TEXT_MUTED);
+            int boxH = m_display.s(150);
+            m_display.drawRoundedRect(startX, startY, dispW - 2 * marginX, boxH, radius, Colors::PANEL_BG);
+            m_display.drawRoundedRectOutline(startX, startY, dispW - 2 * marginX, boxH, radius, m_display.sMin1(1), Colors::DIVIDER);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(46), "Consultando saves no Google Drive e comparando com o console...", m_display.s(19), Colors::CYAN_BRIGHT);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(82), "Aguarde alguns segundos.", m_display.s(15), Colors::TEXT_SECONDARY);
         } else if (!errCopy.empty() && snapshot.empty()) {
-            m_display.drawText(startX, startY + 40, "Erro ao consultar Google Drive:", 20, Colors::STATUS_RED);
-            m_display.drawText(startX, startY + 72, errCopy, 16, Colors::JOYCON_YELLOW);
-            m_display.drawText(startX, startY + 110, "Pressione (X) ou toque em Atualizar para tentar novamente.", 15, Colors::TEXT_MUTED);
+            int boxH = m_display.s(170);
+            m_display.drawRoundedRect(startX, startY, dispW - 2 * marginX, boxH, radius, Colors::PANEL_BG);
+            m_display.drawRoundedRectOutline(startX, startY, dispW - 2 * marginX, boxH, radius, m_display.sMin1(1), Colors::ERROR);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(36), "Erro ao consultar o Google Drive:", m_display.s(19), Colors::ERROR);
+            m_display.drawTextTruncated(startX + m_display.s(28), startY + m_display.s(72), errCopy, m_display.s(15), dispW - 2 * marginX - m_display.s(56), Colors::WARNING);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(110), "Pressione (X) para tentar novamente.", m_display.s(14), Colors::TEXT_MUTED);
         } else if (snapshot.empty()) {
-            m_display.drawText(startX, startY + 40, "Nenhum save encontrado na pasta 'Switch Saves' do Google Drive.", 20, Colors::TEXT_MUTED);
+            int boxH = m_display.s(150);
+            m_display.drawRoundedRect(startX, startY, dispW - 2 * marginX, boxH, radius, Colors::PANEL_BG);
+            m_display.drawRoundedRectOutline(startX, startY, dispW - 2 * marginX, boxH, radius, m_display.sMin1(1), Colors::DIVIDER);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(48), "Nenhum save encontrado na pasta configurada do Google Drive.", m_display.s(19), Colors::TEXT_PRIMARY);
+            m_display.drawText(startX + m_display.s(28), startY + m_display.s(84), "Realize um Backup Completo na tela inicial ou pressione (X) para atualizar.", m_display.s(15), Colors::TEXT_MUTED);
         } else {
-            int endIndex = std::min(static_cast<int>(snapshot.size()), scrollOff + maxVisible);
+            int endIndex = std::min(static_cast<int>(snapshot.size()), scrollOff + kMaxVisible);
             for (int i = scrollOff; i < endIndex; ++i) {
                 int y = startY + (i - scrollOff) * (cardH + spacing);
                 bool isSelected = (i == selIdx);
                 const auto& cand = snapshot[static_cast<size_t>(i)];
 
-                u32 bg = isSelected ? Colors::CARD_HOVER_BG : Colors::CARD_BG;
-                m_display.drawRoundedRect(startX, y, cardW, cardH, 12, bg);
-
-                if (isSelected) {
-                    m_display.drawRect(startX, y + 8, 4, cardH - 16, Colors::STATUS_GREEN);
-                }
+                u32 bg = isSelected ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
+                m_display.drawRoundedRect(startX, y, cardW, cardH, radius, bg);
+                m_display.drawRoundedRectOutline(startX, y, cardW, cardH, radius, m_display.sMin1(1), Colors::DIVIDER);
 
                 const auto& meta = m_textures.getGameMetadata(cand.driveFile.titleId);
 
-                // Ícone do jogo
+                // Ícone oficial ns:app
+                int iconSize = m_display.s(64);
+                int iconX = startX + m_display.s(15);
+                int iconY = y + (cardH - iconSize) / 2;
+                int iconRadius = m_display.s(8);
+
                 if (meta.icon.valid && !meta.icon.pixels.empty()) {
-                    m_display.drawTexture(startX + 16, y + 21, 56, 56, meta.icon.pixels.data(), meta.icon.width, meta.icon.height);
+                    m_display.drawRoundedTexture(iconX, iconY, iconSize, iconSize, iconRadius, meta.icon.pixels.data(), meta.icon.width, meta.icon.height);
                 } else {
-                    m_display.drawRoundedRect(startX + 16, y + 21, 56, 56, 8, Colors::CARD_ALT_BG);
-                    m_display.drawGamepadIcon(startX + 44, y + 49, 28, Colors::JOYCON_CYAN);
+                    m_display.drawRoundedRect(iconX, iconY, iconSize, iconSize, iconRadius, Colors::PANEL_BG);
+                    m_display.drawGamepadIcon(iconX + iconSize / 2, iconY + iconSize / 2, m_display.s(30), Colors::TEXT_SECONDARY);
                 }
+                m_display.drawRoundedRectOutline(iconX, iconY, iconSize, iconSize, iconRadius, m_display.sMin1(1), Colors::DIVIDER);
 
-                // Nome do jogo
-                m_display.drawText(startX + 86, y + 10, meta.name, 19, Colors::TEXT_WHITE);
+                // Botão tátil [ Restaurar ] à direita
+                int btnW = m_display.s(140);
+                int btnH = m_display.s(38);
+                int btnX = startX + cardW - btnW - m_display.s(18);
+                int btnY = y + (cardH - btnH) / 2;
+                u32 btnBg = isSelected ? Colors::SUCCESS_ICON : Colors::PANEL_BG;
+                u32 btnTxt = isSelected ? Colors::TEXT_PRIMARY : Colors::SUCCESS_TEXT;
+                m_display.drawRoundedRect(btnX, btnY, btnW, btnH, m_display.s(8), btnBg);
+                if (!isSelected) {
+                    m_display.drawRoundedRectOutline(btnX, btnY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+                }
+                int btnFontH = m_display.s(15);
+                int lblW = m_display.getFont().measureTextWidth("Restaurar", btnFontH);
+                m_display.drawText(btnX + (btnW - lblW) / 2, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Restaurar", btnFontH, btnTxt);
 
-                // Linha Drive: Data + Tamanho
+                // Nome e linhas de comparação Drive vs Local com truncamento seguro
+                int textX = iconX + iconSize + m_display.s(18);
+                int textMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
+                m_display.drawTextTruncated(textX, y + m_display.s(12), meta.name, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
+
                 std::string driveDate = Utils::TimeUtil::formatUtcDateTime(cand.driveFile.modifiedTime);
                 std::string driveSize = formatSize(cand.driveFile.size);
                 char driveLine[160];
-                std::snprintf(driveLine, sizeof(driveLine), "Nuvem (Drive):  %s   |   %s", driveDate.c_str(), driveSize.c_str());
-                m_display.drawText(startX + 86, y + 40, driveLine, 14, Colors::JOYCON_CYAN);
+                std::snprintf(driveLine, sizeof(driveLine), "Nuvem (Drive):  %s   •   %s", driveDate.c_str(), driveSize.c_str());
+                m_display.drawTextTruncated(textX, y + m_display.s(42), driveLine, m_display.s(14), textMaxW, Colors::ACTION_CLOUD);
 
-                // Linha Local: Data + Tamanho
                 char localLine[160];
                 if (cand.hasLocalSave) {
                     std::string localDate = Utils::TimeUtil::formatUtcDateTime(cand.localModifiedTime);
                     std::string localSize = formatSize(cand.localSizeBytes);
-                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): %s   |   %s", localDate.c_str(), localSize.c_str());
-                    u32 localCol = (cand.driveFile.modifiedTime > cand.localModifiedTime) ? Colors::JOYCON_YELLOW : Colors::STATUS_GREEN;
-                    m_display.drawText(startX + 86, y + 64, localLine, 14, localCol);
+                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): %s   •   %s", localDate.c_str(), localSize.c_str());
+                    u32 localCol = (cand.driveFile.modifiedTime > cand.localModifiedTime) ? Colors::WARNING : Colors::SUCCESS_TEXT;
+                    m_display.drawTextTruncated(textX, y + m_display.s(66), localLine, m_display.s(14), textMaxW, localCol);
                 } else {
                     std::snprintf(localLine, sizeof(localLine), "Local (Switch): Nenhum save local encontrado");
-                    m_display.drawText(startX + 86, y + 64, localLine, 14, Colors::TEXT_MUTED);
+                    m_display.drawTextTruncated(textX, y + m_display.s(66), localLine, m_display.s(14), textMaxW, Colors::TEXT_MUTED);
                 }
 
-                // Botão tátil [ Restaurar ] no lado direito do card
-                int btnW = 136;
-                int btnH = 40;
-                int btnX = startX + cardW - btnW - 16;
-                int btnY = y + (cardH - btnH) / 2;
-                u32 btnBg = isSelected ? Colors::STATUS_GREEN : Colors::CARD_ALT_BG;
-                u32 btnTxt = isSelected ? Colors::TEXT_DARK : Colors::STATUS_GREEN;
-                m_display.drawRoundedRect(btnX, btnY, btnW, btnH, 8, btnBg);
-                int lblW = m_display.getFont().measureTextWidth("Restaurar", 16);
-                m_display.drawText(btnX + (btnW - lblW) / 2, btnY + 10, "Restaurar", 16, btnTxt);
+                if (isSelected) {
+                    m_display.drawFocusBorder(startX, y, cardW, cardH, radius);
+                }
             }
 
-            // Botões táteis de rolagem ▲ / ▼ se houver mais de 5 jogos
-            if (static_cast<int>(snapshot.size()) > maxVisible) {
-                int scrollX = dispW - 60;
-                int footerY = dispH - 48;
-                m_display.drawRoundedRect(scrollX, 88, 44, 54, 8, scrollOff > 0 ? Colors::CARD_HOVER_BG : Colors::CARD_ALT_BG);
-                m_display.drawText(scrollX + 14, 104, "^", 20, scrollOff > 0 ? Colors::JOYCON_CYAN : Colors::TEXT_MUTED);
+            if (hasScroll) {
+                int scrollX = dispW - m_display.s(76);
+                int btnW = m_display.s(46);
+                int btnH = m_display.s(54);
+                bool canUp = (scrollOff > 0);
+                bool canDown = (scrollOff + kMaxVisible < static_cast<int>(snapshot.size()));
 
-                bool canDown = (scrollOff + maxVisible < static_cast<int>(snapshot.size()));
-                m_display.drawRoundedRect(scrollX, footerY - 68, 44, 54, 8, canDown ? Colors::CARD_HOVER_BG : Colors::CARD_ALT_BG);
-                m_display.drawText(scrollX + 14, footerY - 52, "v", 20, canDown ? Colors::JOYCON_CYAN : Colors::TEXT_MUTED);
+                m_display.drawRoundedRect(scrollX, startY, btnW, btnH, m_display.s(8), canUp ? Colors::CARD_IDLE : Colors::PANEL_BG);
+                m_display.drawRoundedRectOutline(scrollX, startY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+                m_display.drawText(scrollX + m_display.s(16), startY + m_display.s(16), "^", m_display.s(20), canUp ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
+
+                int downY = footerY - m_display.s(72);
+                m_display.drawRoundedRect(scrollX, downY, btnW, btnH, m_display.s(8), canDown ? Colors::CARD_IDLE : Colors::PANEL_BG);
+                m_display.drawRoundedRectOutline(scrollX, downY, btnW, btnH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+                m_display.drawText(scrollX + m_display.s(16), downY + m_display.s(16), "v", m_display.s(20), canDown ? Colors::CYAN_BASE : Colors::TEXT_MUTED);
             }
         }
 
-        // Rodapé tátil
-        int footerY = dispH - 48;
-        m_display.drawRect(0, footerY, dispW, 48, Colors::FOOTER_BG);
-        m_display.drawRect(0, footerY, dispW, 1, Colors::CARD_OUTLINE);
-
-        int curX = 36;
-        auto drawBtn = [this, footerY, &curX](std::string_view badge, std::string_view label) {
-            m_display.drawText(curX, footerY + 14, badge, 16, Colors::JOYCON_CYAN);
-            curX += m_display.getFont().measureTextWidth(badge, 16) + 6;
-            m_display.drawText(curX, footerY + 14, label, 16, Colors::TEXT_MUTED);
-            curX += m_display.getFont().measureTextWidth(label, 16) + 26;
+        static constexpr FooterPrompt kPrompts[] = {
+            {"B", "Voltar", static_cast<int>(RestoreTouchAction::BACK)},
+            {"X", "Atualizar", static_cast<int>(RestoreTouchAction::REFRESH)},
+            {"Y", "Restaurar Todos", static_cast<int>(RestoreTouchAction::RESTORE_ALL)},
+            {"A", "Restaurar Jogo", static_cast<int>(RestoreTouchAction::RESTORE_SELECTED)}
         };
-
-        drawBtn("(A)", "Restaurar Jogo");
-        drawBtn("(Y)", "Restaurar Todos");
-        drawBtn("(X)", "Atualizar");
-        drawBtn("(B)", "Voltar");
+        m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
+        m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
     }
 
 } // namespace UI

@@ -1,25 +1,203 @@
 #include "screen_main.hpp"
+#include "../utils/time_util.hpp"
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace UI {
 
+    namespace {
+        static std::string resolveActiveProfileLabel(AccountUid uid) {
+#ifdef __SWITCH__
+            Result rc = accountInitialize(AccountServiceType_Administrator);
+            if (R_FAILED(rc)) {
+                rc = accountInitialize(AccountServiceType_System);
+                if (R_FAILED(rc)) {
+                    rc = accountInitialize(AccountServiceType_Application);
+                }
+            }
+            if (R_SUCCEEDED(rc)) {
+                auto guard = Core::makeScopeGuard([]() {
+                    accountExit();
+                });
+                AccountProfile profile{};
+                if (R_SUCCEEDED(accountGetProfile(&profile, uid))) {
+                    AccountProfileBase base{};
+                    Result prc = accountProfileGet(&profile, nullptr, &base);
+                    accountProfileClose(&profile);
+                    if (R_SUCCEEDED(prc)) {
+                        const char* nul = static_cast<const char*>(std::memchr(base.nickname, '\0', sizeof(base.nickname)));
+                        size_t len = nul ? static_cast<size_t>(nul - base.nickname) : sizeof(base.nickname);
+                        if (len > 0) {
+                            return std::string(base.nickname, len);
+                        }
+                    }
+                }
+            }
+#endif
+            std::string uidStr = Storage::SaveManager::formatUid(uid);
+            bool allZero = uidStr.empty() || std::all_of(uidStr.begin(), uidStr.end(), [](char c) { return c == '0'; });
+            if (allZero) {
+                return "Não identificado";
+            }
+            if (uidStr.size() >= 8) {
+                return "ID " + uidStr.substr(0, 4) + "-" + uidStr.substr(4, 4);
+            }
+            return "ID " + uidStr;
+        }
+    } // namespace
+
     ScreenMain::ScreenMain(
         Display& display,
+        TextureCache& textures,
         Core::SyncEngine& engine,
         Network::DriveClient& client,
         Storage::SaveManager& saveManager
     ) : m_display(display),
+        m_textures(textures),
         m_engine(engine),
         m_client(client),
         m_saveManager(saveManager),
-        m_selectedCard(0) {}
+        m_selectedCard(client.isConfigured() ? 0 : 3),
+        m_lastTopColumn(0),
+        m_lastConfigured(client.isConfigured()),
+        m_profileLabel("Não identificado"),
+        m_lastBackupTime(0),
+        m_footerHitCount(0) {
+        refreshSummary();
+    }
+
+    void ScreenMain::refreshSummary() {
+        AccountUid uid = m_engine.getActiveUid();
+        m_profileLabel = resolveActiveProfileLabel(uid);
+        m_detectedGames = m_saveManager.listAvailableSaves(uid);
+
+        std::time_t latestTs = 0;
+        for (const auto& info : m_detectedGames) {
+            if (info.lastModified > latestTs) {
+                latestTs = info.lastModified;
+            }
+        }
+        m_lastBackupTime = latestTs;
+
+        // Pré-aquece cache de miniaturas ns:app para a vitrine da Home
+        size_t warmCount = std::min<size_t>(m_detectedGames.size(), 6);
+        for (size_t i = 0; i < warmCount; ++i) {
+            m_textures.getGameMetadata(m_detectedGames[i].titleId);
+        }
+
+        ensureFocusConsistent();
+    }
+
+    void ScreenMain::ensureFocusConsistent() {
+        bool configured = m_client.isConfigured();
+        if (configured != m_lastConfigured) {
+            m_lastConfigured = configured;
+            if (configured && m_selectedCard == 3) {
+                m_selectedCard = m_lastTopColumn;
+            } else if (!configured && m_selectedCard != 3) {
+                m_selectedCard = 3;
+            }
+        }
+        if (configured && m_selectedCard == 3) {
+            m_selectedCard = m_lastTopColumn;
+        }
+    }
+
+    ScreenMain::BentoLayout ScreenMain::computeBentoLayout(bool configured) const noexcept {
+        BentoLayout layout{};
+        int dispW = static_cast<int>(m_display.getWidth());
+        int dispH = static_cast<int>(m_display.getHeight());
+
+        int marginX = m_display.s(30);
+        int topY = m_display.s(82);
+        int footerH = m_display.s(56);
+        int panelH = dispH - topY - footerH - m_display.s(18);
+        int panelW = m_display.s(354);
+        int gap = m_display.s(16);
+
+        int rx = marginX + panelW + m_display.s(20);
+        int rw = dispW - rx - marginX;
+
+        if (configured) {
+            layout.hasLinkBanner = false;
+            int topH = (panelH - gap) * 52 / 100;
+            int botH = panelH - gap - topH;
+            int halfW = (rw - gap) / 2;
+
+            layout.backupCard = Rect{rx, topY, halfW, topH};
+            layout.restoreCard = Rect{rx + halfW + gap, topY, rw - halfW - gap, topH};
+            layout.manageCard = Rect{rx, topY + topH + gap, rw, botH};
+        } else {
+            layout.hasLinkBanner = true;
+            int bannerH = m_display.s(124);
+            int midH = m_display.s(176);
+            int botH = panelH - bannerH - midH - (2 * gap);
+            int halfW = (rw - gap) / 2;
+
+            layout.linkBanner = Rect{rx, topY, rw, bannerH};
+            layout.backupCard = Rect{rx, topY + bannerH + gap, halfW, midH};
+            layout.restoreCard = Rect{rx + halfW + gap, topY + bannerH + gap, rw - halfW - gap, midH};
+            layout.manageCard = Rect{rx, topY + bannerH + gap + midH + gap, rw, botH};
+        }
+
+        return layout;
+    }
 
     void ScreenMain::handleInput(u64 kDown) {
+        ensureFocusConsistent();
 #ifdef __SWITCH__
-        if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
-            m_selectedCard = (m_selectedCard + 1) % 4;
-        } else if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
-            m_selectedCard = (m_selectedCard + 3) % 4;
+        bool configured = m_client.isConfigured();
+        bool moveLeft = (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0;
+        bool moveRight = (kDown & (HidNpadButton_Right | HidNpadButton_StickLRight)) != 0;
+        bool moveUp = (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+        bool moveDown = (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+
+        if (configured) {
+            if (m_selectedCard == 0 || m_selectedCard == 1) {
+                if (moveLeft) {
+                    m_selectedCard = 0;
+                    m_lastTopColumn = 0;
+                } else if (moveRight) {
+                    m_selectedCard = 1;
+                    m_lastTopColumn = 1;
+                } else if (moveDown) {
+                    m_lastTopColumn = m_selectedCard;
+                    m_selectedCard = 2;
+                }
+            } else if (m_selectedCard == 2) {
+                if (moveUp) {
+                    m_selectedCard = m_lastTopColumn;
+                } else if (moveLeft) {
+                    m_lastTopColumn = 0;
+                } else if (moveRight) {
+                    m_lastTopColumn = 1;
+                }
+            }
+        } else {
+            if (m_selectedCard == 3) {
+                if (moveDown) {
+                    m_selectedCard = m_lastTopColumn;
+                }
+            } else if (m_selectedCard == 0 || m_selectedCard == 1) {
+                if (moveUp) {
+                    m_lastTopColumn = m_selectedCard;
+                    m_selectedCard = 3;
+                } else if (moveLeft) {
+                    m_selectedCard = 0;
+                    m_lastTopColumn = 0;
+                } else if (moveRight) {
+                    m_selectedCard = 1;
+                    m_lastTopColumn = 1;
+                } else if (moveDown) {
+                    m_lastTopColumn = m_selectedCard;
+                    m_selectedCard = 2;
+                }
+            } else if (m_selectedCard == 2) {
+                if (moveUp) {
+                    m_selectedCard = m_lastTopColumn;
+                }
+            }
         }
 #else
         (void)kDown;
@@ -28,172 +206,383 @@ namespace UI {
 
     MainTouchAction ScreenMain::handleTouch(const TouchEvent& touch) {
         if (!touch.tapped) return MainTouchAction::NONE;
+        ensureFocusConsistent();
 
-        int dispW = static_cast<int>(m_display.getWidth());
-        int dispH = static_cast<int>(m_display.getHeight());
-        int footerY = dispH - 48;
-
-        // Toque nos botões do rodapé
-        if (touch.y >= footerY) {
-            if (touch.x >= 180 && touch.x < 365) return MainTouchAction::OPEN_HELP;
-            if (touch.x >= 365 && touch.x < 565) return MainTouchAction::OPEN_SETTINGS;
-            if (touch.x >= 565 && touch.x < 710) return MainTouchAction::EXIT_APP;
-            if (touch.x < 180) return MainTouchAction::ACTIVATE_CARD;
-            return MainTouchAction::NONE;
+        for (size_t i = 0; i < m_footerHitCount; ++i) {
+            if (m_footerHits[i].bounds.contains(touch.x, touch.y)) {
+                return static_cast<MainTouchAction>(m_footerHits[i].actionId);
+            }
         }
 
-        // Toque nos 4 cards de ação à direita
-        int startX = 400;
-        int startY = 88;
-        int cardW = dispW - startX - 36;
-        int cardH = 92;
-        int spacing = 18;
+        BentoLayout layout = computeBentoLayout(m_client.isConfigured());
 
-        if (touch.x >= startX && touch.x <= startX + cardW) {
-            for (int i = 0; i < 4; ++i) {
-                int y = startY + i * (cardH + spacing);
-                if (touch.y >= y && touch.y <= y + cardH) {
-                    m_selectedCard = i;
-                    return MainTouchAction::ACTIVATE_CARD;
-                }
-            }
+        if (layout.hasLinkBanner && layout.linkBanner.contains(touch.x, touch.y)) {
+            m_selectedCard = 3;
+            return MainTouchAction::ACTIVATE_CARD;
+        }
+        if (layout.backupCard.contains(touch.x, touch.y)) {
+            m_selectedCard = 0;
+            m_lastTopColumn = 0;
+            return MainTouchAction::ACTIVATE_CARD;
+        }
+        if (layout.restoreCard.contains(touch.x, touch.y)) {
+            m_selectedCard = 1;
+            m_lastTopColumn = 1;
+            return MainTouchAction::ACTIVATE_CARD;
+        }
+        if (layout.manageCard.contains(touch.x, touch.y)) {
+            m_selectedCard = 2;
+            return MainTouchAction::ACTIVATE_CARD;
         }
 
         return MainTouchAction::NONE;
     }
 
     void ScreenMain::renderHeader() {
-        m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), 64, Colors::HEADER_BG);
-        m_display.drawText(36, 18, "Google Drive Cloud Save", 26, Colors::TEXT_PRIMARY);
+        int dispW = static_cast<int>(m_display.getWidth());
+        int headerH = m_display.s(64);
+        int marginX = m_display.s(30);
 
-        bool online = m_client.isConfigured();
-        u32 badgeColor = online ? Colors::STATUS_GREEN : Colors::JOYCON_YELLOW;
-        std::string_view statusText = online ? "● Conectado" : "● Não Vinculado";
+        m_display.drawRect(0, 0, dispW, headerH, Colors::CANVAS_BG);
 
-        int textW = m_display.getFont().measureTextWidth(statusText, 18);
-        int badgeX = static_cast<int>(m_display.getWidth()) - textW - 36;
-        m_display.drawText(badgeX, 22, statusText, 18, badgeColor);
+        // Barra vertical fina Switch Cyan + Título + Versão discreta
+        m_display.drawRoundedRect(marginX, m_display.s(17), m_display.s(4), m_display.s(30), m_display.s(2), Colors::CYAN_BASE);
 
-        // Linha divisória sutil
-        m_display.drawRect(0, 63, static_cast<int>(m_display.getWidth()), 1, Colors::CARD_OUTLINE);
+        int titleX = marginX + m_display.s(14);
+        int titleH = m_display.s(24);
+        static constexpr std::string_view kTitle = "Google Drive Cloud Save";
+        m_display.drawText(titleX, m_display.s(18), kTitle, titleH, Colors::TEXT_PRIMARY);
+
+        int titleW = m_display.getFont().measureTextWidth(kTitle, titleH);
+        m_display.drawText(titleX + titleW + m_display.s(12), m_display.s(24), "v0.1.1", m_display.s(14), Colors::TEXT_MUTED);
+
+        // Indicador discreto de status à direita (sem pílula 720p/1080p)
+        bool connected = m_client.isConfigured();
+        u32 dotCol = connected ? Colors::SUCCESS_ICON : Colors::ERROR;
+        u32 txtCol = connected ? Colors::SUCCESS_TEXT : Colors::ERROR;
+        std::string_view statusLbl = connected ? "Conectado" : "Desconectado";
+
+        int statusH = m_display.s(17);
+        int statusW = m_display.getFont().measureTextWidth(statusLbl, statusH);
+        int dotR = m_display.s(5);
+        int rightEdge = dispW - m_display.s(36);
+        int textX = rightEdge - statusW;
+        int dotX = textX - m_display.s(12) - dotR;
+
+        m_display.fillCircle(dotX, m_display.s(32), dotR, dotCol);
+        m_display.drawText(textX, m_display.s(22), statusLbl, statusH, txtCol);
+
+        // Divisor sutil 1px
+        m_display.drawRect(marginX, headerH - m_display.sMin1(1), dispW - 2 * marginX, m_display.sMin1(1), Colors::DIVIDER);
     }
 
     void ScreenMain::renderLeftStatus() {
-        int panelX = 36;
-        int panelY = 88;
-        int panelW = 340;
-        int panelH = static_cast<int>(m_display.getHeight()) - 148;
+        int dispH = static_cast<int>(m_display.getHeight());
+        int panelX = m_display.s(30);
+        int panelY = m_display.s(82);
+        int panelW = m_display.s(354);
+        int footerH = m_display.s(56);
+        int panelH = dispH - panelY - footerH - m_display.s(18);
+        int radius = m_display.s(10);
 
-        m_display.drawRoundedRect(panelX, panelY, panelW, panelH, 12, Colors::CARD_BG);
-        m_display.drawText(panelX + 24, panelY + 24, "Status do Console", 20, Colors::TEXT_WHITE);
+        m_display.drawRoundedRect(panelX, panelY, panelW, panelH, radius, Colors::PANEL_BG);
+        m_display.drawRoundedRectOutline(panelX, panelY, panelW, panelH, radius, m_display.sMin1(1), Colors::DIVIDER);
 
-        int curY = panelY + 70;
-        // 1. Conta ativa
-        m_display.drawText(panelX + 24, curY, "Perfil Switch", 14, Colors::TEXT_MUTED);
-        curY += 22;
-        std::string uidStr = Storage::SaveManager::formatUid(m_engine.getActiveUid());
-        std::string shortUid = uidStr.empty() ? "Nenhum" : (uidStr.substr(0, 12) + "...");
-        m_display.drawText(panelX + 24, curY, shortUid, 16, Colors::TEXT_PRIMARY);
+        int padX = m_display.s(22);
+        int innerW = panelW - 2 * padX;
+        int curY = panelY + m_display.s(22);
 
-        curY += 46;
-        // 2. Pasta destino
-        m_display.drawText(panelX + 24, curY, "Pasta no Google Drive", 14, Colors::TEXT_MUTED);
-        curY += 22;
-        m_display.drawText(panelX + 24, curY, m_client.getFolderName(), 16, Colors::JOYCON_CYAN);
+        m_display.drawText(panelX + padX, curY, "Resumo da Conta", m_display.s(18), Colors::TEXT_PRIMARY);
+        curY += m_display.s(32);
+        m_display.drawRect(panelX + padX, curY, innerW, m_display.sMin1(1), Colors::DIVIDER);
+        curY += m_display.s(20);
 
-        curY += 46;
-        // 3. Status da Nuvem
-        m_display.drawText(panelX + 24, curY, "Status da Conexão", 14, Colors::TEXT_MUTED);
-        curY += 22;
-        bool ready = m_client.isConfigured();
-        m_display.drawText(panelX + 24, curY, ready ? "Pronto para Sincronia" : "Aguardando Vinculação", 16, ready ? Colors::STATUS_GREEN : Colors::JOYCON_YELLOW);
+        auto drawField = [&](std::string_view label, std::string_view value, u32 valColor) {
+            m_display.drawText(panelX + padX, curY, label, m_display.s(13), Colors::TEXT_MUTED);
+            curY += m_display.s(20);
+            m_display.drawTextTruncated(panelX + padX, curY, value, m_display.s(17), innerW, valColor);
+            curY += m_display.s(46);
+        };
 
-        curY += 46;
-        // 4. Versão do Sistema
-        m_display.drawText(panelX + 24, curY, "Versão do Sistema", 14, Colors::TEXT_MUTED);
-        curY += 22;
-        m_display.drawText(panelX + 24, curY, "v0.1.1 (Touch + Seletivo)", 16, Colors::TEXT_MUTED);
+        // 1. Perfil Ativo
+        drawField("Perfil Ativo", m_profileLabel, Colors::TEXT_PRIMARY);
+
+        // 2. Pasta no Drive
+        const std::string& folder = m_client.getFolderName();
+        drawField("Pasta no Drive", folder.empty() ? "Switch Saves" : folder, Colors::CYAN_BASE);
+
+        // 3. Status da Sincronia
+        bool configured = m_client.isConfigured();
+        std::string_view syncStateText = "Conta não vinculada";
+        u32 syncStateCol = Colors::WARNING;
+        if (m_engine.isRunning()) {
+            syncStateText = "Sincronizando...";
+            syncStateCol = Colors::CYAN_BRIGHT;
+        } else if (configured) {
+            syncStateText = "Pronto para sincronizar";
+            syncStateCol = Colors::SUCCESS_TEXT;
+        }
+        drawField("Status da Sincronia", syncStateText, syncStateCol);
+
+        // 4. Último Backup
+        std::string backupStr = Utils::TimeUtil::formatUtcDateTime(m_lastBackupTime);
+        drawField("Último Backup", backupStr, Colors::TEXT_SECONDARY);
+
+        // 5. Jogos Detectados
+        char countBuf[48];
+        if (m_detectedGames.size() == 1) {
+            std::snprintf(countBuf, sizeof(countBuf), "1 título");
+        } else {
+            std::snprintf(countBuf, sizeof(countBuf), "%zu títulos", m_detectedGames.size());
+        }
+        drawField("Jogos Detectados", countBuf, Colors::TEXT_PRIMARY);
+
+        // Rodapé interno discreto
+        int hintDivY = panelY + panelH - m_display.s(44);
+        m_display.drawRect(panelX + padX, hintDivY, innerW, m_display.sMin1(1), Colors::DIVIDER);
+        m_display.drawTextTruncated(
+            panelX + padX,
+            hintDivY + m_display.s(13),
+            "[-] Configurações   (Y) Conta Google",
+            m_display.s(13),
+            innerW,
+            Colors::TEXT_MUTED
+        );
     }
 
-    void ScreenMain::renderRightCards() {
-        int startX = 400;
-        int startY = 88;
-        int cardW = static_cast<int>(m_display.getWidth()) - startX - 36;
-        int cardH = 92;
-        int spacing = 18;
+    void ScreenMain::renderActionCard(
+        const Rect& bounds,
+        int cardId,
+        const char* title,
+        const char* line1,
+        const char* line2,
+        bool dimmed,
+        bool focused
+    ) {
+        int radius = m_display.s(10);
+        u32 bg = focused ? Colors::CARD_FOCUS : (dimmed ? Colors::CARD_DIMMED : Colors::CARD_IDLE);
+        m_display.drawRoundedRect(bounds.x, bounds.y, bounds.w, bounds.h, radius, bg);
+        m_display.drawRoundedRectOutline(bounds.x, bounds.y, bounds.w, bounds.h, radius, m_display.sMin1(1), Colors::DIVIDER);
 
-        struct CardDef {
-            const char* title;
-            const char* subtitle;
-            u32 iconColor;
-        };
+        int padX = m_display.s(22);
+        int padY = m_display.s(20);
+        int iconBox = m_display.s(48);
+        int iconCx = bounds.x + padX + iconBox / 2;
+        int iconCy = bounds.y + padY + iconBox / 2;
 
-        static constexpr CardDef cards[4] = {
-            {"Backup Completo", "Envia todos os saves do perfil ativo para o Google Drive", Colors::JOYCON_CYAN},
-            {"Restaurar da Nuvem", "Compara data/tamanho Drive vs Local e restaura jogo por jogo", Colors::STATUS_GREEN},
-            {"Gerenciar por Jogo", "Visualizar jogos locais e enviar backup individual", Colors::JOYCON_YELLOW},
-            {"Vincular Conta Google", "Autenticar via código na tela em google.com/device", Colors::DRIVE_BLUE}
-        };
+        m_display.drawRoundedRect(bounds.x + padX, bounds.y + padY, iconBox, iconBox, m_display.s(10), Colors::PANEL_BG);
 
-        for (int i = 0; i < 4; ++i) {
-            int y = startY + i * (cardH + spacing);
-            bool isSelected = (m_selectedCard == i);
+        u32 cloudColor = dimmed ? Colors::TEXT_MUTED : (cardId == 0 ? Colors::ACTION_CLOUD : Colors::SUCCESS_ICON);
+        if (cardId == 0) {
+            m_display.drawCloudUploadIcon(iconCx, iconCy, m_display.s(28), cloudColor);
+        } else {
+            m_display.drawCloudDownloadIcon(iconCx, iconCy, m_display.s(28), cloudColor);
+        }
 
-            u32 bgCol = isSelected ? Colors::CARD_HOVER_BG : Colors::CARD_BG;
+        int textW = bounds.w - 2 * padX;
+        int textY = bounds.y + padY + iconBox + m_display.s(18);
+        u32 titleCol = dimmed ? Colors::TEXT_SECONDARY : Colors::TEXT_PRIMARY;
+        u32 subCol = dimmed ? Colors::TEXT_MUTED : Colors::TEXT_SECONDARY;
 
-            m_display.drawRoundedRect(startX, y, cardW, cardH, 12, bgCol);
-            if (isSelected) {
-                // Indicador de foco Joy-Con no lado esquerdo do card
-                m_display.drawRect(startX, y + 8, 4, cardH - 16, cards[i].iconColor);
-            }
+        m_display.drawTextTruncated(bounds.x + padX, textY, title, m_display.s(21), textW, titleCol);
+        textY += m_display.s(30);
+        m_display.drawTextTruncated(bounds.x + padX, textY, line1, m_display.s(14), textW, subCol);
+        if (line2 && line2[0] != '\0' && bounds.h >= m_display.s(190)) {
+            textY += m_display.s(20);
+            m_display.drawTextTruncated(bounds.x + padX, textY, line2, m_display.s(14), textW, subCol);
+        }
 
-            // Moldura do ícone vetorial (48x48)
-            int boxX = startX + 20;
-            int boxY = y + 22;
-            m_display.drawRoundedRect(boxX, boxY, 48, 48, 10, Colors::CARD_ALT_BG);
+        if (dimmed) {
+            int warnY = bounds.y + bounds.h - m_display.s(30);
+            m_display.drawTextTruncated(bounds.x + padX, warnY, "Requer conta vinculada", m_display.s(13), textW, Colors::WARNING);
+        }
 
-            int icx = boxX + 24;
-            int icy = boxY + 24;
-            if (i == 0) {
-                m_display.drawCloudUploadIcon(icx, icy, 26, Colors::JOYCON_CYAN);
-            } else if (i == 1) {
-                m_display.drawCloudDownloadIcon(icx, icy, 26, Colors::STATUS_GREEN);
-            } else if (i == 2) {
-                m_display.drawGamepadIcon(icx, icy, 26, Colors::JOYCON_YELLOW);
-            } else {
-                m_display.drawGoogleDriveIcon(icx, icy, 22);
-            }
-
-            // Título e subtítulo
-            m_display.drawText(startX + 84, y + 20, cards[i].title, 20, Colors::TEXT_WHITE);
-            m_display.drawText(startX + 84, y + 50, cards[i].subtitle, 14, Colors::TEXT_MUTED);
+        if (focused) {
+            m_display.drawFocusBorder(bounds.x, bounds.y, bounds.w, bounds.h, radius);
         }
     }
 
+    void ScreenMain::renderShowcaseCard(const Rect& bounds, bool configured, bool focused) {
+        int radius = m_display.s(10);
+        u32 bg = focused ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
+        m_display.drawRoundedRect(bounds.x, bounds.y, bounds.w, bounds.h, radius, bg);
+        m_display.drawRoundedRectOutline(bounds.x, bounds.y, bounds.w, bounds.h, radius, m_display.sMin1(1), Colors::DIVIDER);
+
+        int padX = m_display.s(24);
+        int titleY = bounds.y + m_display.s(20);
+        int innerW = bounds.w - 2 * padX;
+
+        char countLabel[48];
+        if (m_detectedGames.size() == 1) {
+            std::snprintf(countLabel, sizeof(countLabel), "1 título no console");
+        } else {
+            std::snprintf(countLabel, sizeof(countLabel), "%zu títulos no console", m_detectedGames.size());
+        }
+        int countH = m_display.s(15);
+        int countW = m_display.getFont().measureTextWidth(countLabel, countH);
+
+        m_display.drawTextTruncated(bounds.x + padX, titleY, "Gerenciar por Jogo", m_display.s(22), innerW - countW - m_display.s(16), Colors::TEXT_PRIMARY);
+        m_display.drawText(bounds.x + bounds.w - padX - countW, titleY + m_display.s(5), countLabel, countH, Colors::TEXT_MUTED);
+
+        int subY = titleY + m_display.s(29);
+        m_display.drawTextTruncated(
+            bounds.x + padX,
+            subY,
+            "Enviar backup individual ou consultar histórico por título",
+            m_display.s(14),
+            innerW,
+            Colors::TEXT_SECONDARY
+        );
+
+        int stripY = subY + m_display.s(30);
+        int availStripH = (bounds.y + bounds.h - m_display.s(18)) - stripY;
+        int targetThumb = configured ? m_display.s(82) : m_display.s(66);
+        int thumbSize = std::clamp(availStripH, m_display.s(48), targetThumb);
+        int thumbGap = m_display.s(14);
+        int thumbRadius = m_display.s(8);
+
+        if (m_detectedGames.empty()) {
+            int emptyH = std::max(m_display.s(52), thumbSize);
+            m_display.drawRoundedRect(bounds.x + padX, stripY, innerW, emptyH, thumbRadius, Colors::PANEL_BG);
+            m_display.drawRoundedRectOutline(bounds.x + padX, stripY, innerW, emptyH, thumbRadius, m_display.sMin1(1), Colors::DIVIDER);
+            static constexpr std::string_view kEmptyMsg = "Nenhum save de jogo detectado no console";
+            int msgH = m_display.s(15);
+            int msgW = m_display.getFont().measureTextWidth(kEmptyMsg, msgH);
+            m_display.drawTextTruncated(
+                bounds.x + padX + std::max(m_display.s(12), (innerW - msgW) / 2),
+                stripY + (emptyH - msgH) / 2,
+                kEmptyMsg,
+                msgH,
+                innerW - m_display.s(24),
+                Colors::TEXT_MUTED
+            );
+        } else {
+            int maxSlots = std::clamp((innerW + thumbGap) / (thumbSize + thumbGap), 1, 6);
+            size_t totalGames = m_detectedGames.size();
+            bool hasOverflow = (totalGames > static_cast<size_t>(maxSlots));
+            size_t iconCount = hasOverflow ? static_cast<size_t>(maxSlots - 1) : totalGames;
+
+            int curX = bounds.x + padX;
+            for (size_t i = 0; i < iconCount; ++i) {
+                u64 tid = m_detectedGames[i].titleId;
+                const auto& meta = m_textures.getGameMetadata(tid);
+
+                if (meta.icon.valid && !meta.icon.pixels.empty()) {
+                    m_display.drawRoundedTexture(
+                        curX, stripY, thumbSize, thumbSize, thumbRadius,
+                        meta.icon.pixels.data(), meta.icon.width, meta.icon.height
+                    );
+                } else {
+                    m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::PANEL_BG);
+                    m_display.drawGamepadIcon(curX + thumbSize / 2, stripY + thumbSize / 2, (thumbSize * 45) / 100, Colors::TEXT_SECONDARY);
+                }
+                m_display.drawRoundedRectOutline(curX, stripY, thumbSize, thumbSize, thumbRadius, m_display.sMin1(1), Colors::DIVIDER);
+                curX += thumbSize + thumbGap;
+            }
+
+            if (hasOverflow) {
+                size_t remaining = totalGames - iconCount;
+                char moreBuf[16];
+                std::snprintf(moreBuf, sizeof(moreBuf), "+%zu", remaining);
+
+                m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::PANEL_BG);
+                m_display.drawRoundedRectOutline(curX, stripY, thumbSize, thumbSize, thumbRadius, m_display.sMin1(1), Colors::DIVIDER);
+
+                int moreH = m_display.s(20);
+                int moreW = m_display.getFont().measureTextWidth(moreBuf, moreH);
+                m_display.drawText(
+                    curX + (thumbSize - moreW) / 2,
+                    stripY + (thumbSize - moreH) / 2,
+                    moreBuf,
+                    moreH,
+                    Colors::TEXT_SECONDARY
+                );
+            }
+        }
+
+        if (focused) {
+            m_display.drawFocusBorder(bounds.x, bounds.y, bounds.w, bounds.h, radius);
+        }
+    }
+
+    void ScreenMain::renderRightBento() {
+        bool configured = m_client.isConfigured();
+        BentoLayout layout = computeBentoLayout(configured);
+
+        if (layout.hasLinkBanner) {
+            bool bannerFocused = (m_selectedCard == 3);
+            int radius = m_display.s(10);
+            u32 bg = bannerFocused ? Colors::CARD_FOCUS : Colors::CARD_IDLE;
+            m_display.drawRoundedRect(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius, bg);
+            m_display.drawRoundedRectOutline(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius, m_display.sMin1(1), Colors::DIVIDER);
+
+            int padX = m_display.s(22);
+            int iconBox = m_display.s(54);
+            int iconX = layout.linkBanner.x + padX;
+            int iconY = layout.linkBanner.y + (layout.linkBanner.h - iconBox) / 2;
+            m_display.drawRoundedRect(iconX, iconY, iconBox, iconBox, m_display.s(10), Colors::PANEL_BG);
+            m_display.drawGoogleDriveIcon(iconX + iconBox / 2, iconY + iconBox / 2, m_display.s(26));
+
+            int pillW = m_display.s(112);
+            int pillH = m_display.s(36);
+            int pillX = layout.linkBanner.x + layout.linkBanner.w - padX - pillW;
+            int pillY = layout.linkBanner.y + (layout.linkBanner.h - pillH) / 2;
+            m_display.drawRoundedRect(pillX, pillY, pillW, pillH, m_display.s(8), bannerFocused ? Colors::CYAN_BASE : Colors::PANEL_BG);
+            int pH = m_display.s(15);
+            int pW = m_display.getFont().measureTextWidth("Vincular", pH);
+            m_display.drawText(pillX + (pillW - pW) / 2, pillY + (pillH - pH) / 2 - m_display.sMin1(1), "Vincular", pH, bannerFocused ? Colors::TEXT_DARK : Colors::CYAN_BASE);
+
+            int textX = iconX + iconBox + m_display.s(18);
+            int textW = pillX - textX - m_display.s(16);
+            m_display.drawTextTruncated(textX, layout.linkBanner.y + m_display.s(28), "Vincular Conta Google", m_display.s(22), textW, Colors::TEXT_PRIMARY);
+            m_display.drawTextTruncated(textX, layout.linkBanner.y + m_display.s(62), "Autenticar via código em google.com/device", m_display.s(15), textW, Colors::TEXT_SECONDARY);
+
+            if (bannerFocused) {
+                m_display.drawFocusBorder(layout.linkBanner.x, layout.linkBanner.y, layout.linkBanner.w, layout.linkBanner.h, radius);
+            }
+        }
+
+        renderActionCard(
+            layout.backupCard,
+            0,
+            "Backup Completo",
+            "Envia todos os saves locais",
+            "do perfil ativo para o Drive",
+            !configured,
+            m_selectedCard == 0
+        );
+
+        renderActionCard(
+            layout.restoreCard,
+            1,
+            "Restaurar da Nuvem",
+            "Compara nuvem vs. local e",
+            "restaura por título ou em lote",
+            !configured,
+            m_selectedCard == 1
+        );
+
+        renderShowcaseCard(layout.manageCard, configured, m_selectedCard == 2);
+    }
+
     void ScreenMain::renderFooter() {
-        int footerY = static_cast<int>(m_display.getHeight()) - 48;
-        m_display.drawRect(0, footerY, static_cast<int>(m_display.getWidth()), 48, Colors::FOOTER_BG);
-        m_display.drawRect(0, footerY, static_cast<int>(m_display.getWidth()), 1, Colors::CARD_OUTLINE);
-
-        int curX = 36;
-        auto drawBtn = [this, footerY, &curX](std::string_view badge, std::string_view label) {
-            m_display.drawText(curX, footerY + 14, badge, 16, Colors::JOYCON_CYAN);
-            curX += m_display.getFont().measureTextWidth(badge, 16) + 6;
-            m_display.drawText(curX, footerY + 14, label, 16, Colors::TEXT_MUTED);
-            curX += m_display.getFont().measureTextWidth(label, 16) + 24;
+        static constexpr FooterPrompt kPrompts[] = {
+            {"+", "Sair", static_cast<int>(MainTouchAction::EXIT_APP)},
+            {"-", "Configurações", static_cast<int>(MainTouchAction::OPEN_SETTINGS)},
+            {"Y", "Conta Google", static_cast<int>(MainTouchAction::OPEN_OAUTH)},
+            {"X", "Guia & Ajuda", static_cast<int>(MainTouchAction::OPEN_HELP)},
+            {"A", "Confirmar", static_cast<int>(MainTouchAction::ACTIVATE_CARD)}
         };
-
-        drawBtn("(A)", "Confirmar");
-        drawBtn("(X)", "Guia & Ajuda");
-        drawBtn("(-)", "Configurações");
-        drawBtn("(+)", "Sair");
+        m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
+        m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
     }
 
     void ScreenMain::render() {
-        m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), static_cast<int>(m_display.getHeight()), Colors::BG_DARK_TOP);
+        ensureFocusConsistent();
+        m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), static_cast<int>(m_display.getHeight()), Colors::CANVAS_BG);
         renderHeader();
         renderLeftStatus();
-        renderRightCards();
+        renderRightBento();
         renderFooter();
     }
 

@@ -3,6 +3,7 @@
 #include "texture_cache.hpp"
 #include "../storage/save_manager.hpp"
 #include "../network/drive_client.hpp"
+#include <array>
 #include <vector>
 
 namespace UI {
@@ -10,6 +11,7 @@ namespace UI {
     enum class SelectTouchAction {
         NONE,
         SYNC_SELECTED,
+        OPEN_HISTORY,
         BACK
     };
 
@@ -38,6 +40,9 @@ namespace UI {
         std::vector<Storage::GameSaveInfo> m_games;
         int m_selectedIndex;
         int m_scrollOffset;
+
+        std::array<FooterHitBox, 4> m_footerHits{};
+        size_t m_footerHitCount;
     };
 
 } // namespace UI

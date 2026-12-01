@@ -9,6 +9,7 @@
 #include "../network/drive_client.hpp"
 #include "../network/oauth_manager.hpp"
 #include "../storage/save_manager.hpp"
+#include <array>
 
 namespace UI {
 
@@ -36,7 +37,8 @@ namespace UI {
 
     private:
         void activateMainCard(int sel);
-        void renderSettingsModal();
+        void activateSettingsOption(int option);
+        void renderSettingsScreen();
         void renderOAuthModal();
         void renderOperationModal();
         void renderHelpModal();
@@ -54,6 +56,8 @@ namespace UI {
         ScreenRestore m_screenRestore;
 
         int m_settingsOption;
+        std::array<FooterHitBox, 4> m_settingsFooterHits{};
+        size_t m_settingsFooterHitCount;
     };
 
 } // namespace UI
