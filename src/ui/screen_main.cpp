@@ -556,8 +556,8 @@ namespace UI {
             layout.restoreCard,
             1,
             "Restaurar da Nuvem",
-            "Compara nuvem vs. local e",
-            "restaura por título ou em lote",
+            "Baixa saves mais recentes da nuvem",
+            "",
             !configured,
             m_selectedCard == 1
         );
