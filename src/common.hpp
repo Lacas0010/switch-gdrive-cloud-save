@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef APP_VERSION_STR
+#define APP_VERSION_STR "0.2.1"
+#endif
+
 #ifdef __SWITCH__
 #include <switch.h>
 #else
@@ -38,6 +42,9 @@ struct AccountUid {
 #endif
 
 namespace Core {
+
+    inline constexpr const char* kAppVersion = APP_VERSION_STR;
+    inline constexpr const char* kAppVersionTag = "v" APP_VERSION_STR;
 
     // RAII para ponteiros FILE*
     struct FileCloser {

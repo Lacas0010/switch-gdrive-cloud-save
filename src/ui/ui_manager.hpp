@@ -8,6 +8,7 @@
 #include "../core/sync_engine.hpp"
 #include "../network/drive_client.hpp"
 #include "../network/oauth_manager.hpp"
+#include "../network/updater.hpp"
 #include "../storage/save_manager.hpp"
 #include <array>
 
@@ -19,7 +20,8 @@ namespace UI {
             Core::StateMachine& stateMachine,
             Core::SyncEngine& syncEngine,
             Network::DriveClient& driveClient,
-            Storage::SaveManager& saveManager
+            Storage::SaveManager& saveManager,
+            Network::Updater& updater
         );
         ~UIManager();
 
@@ -32,6 +34,7 @@ namespace UI {
         void update();
         void render();
 
+        bool shouldExitForReload() const noexcept { return m_exitForReload; }
         u32 getDisplayWidth() const noexcept { return m_display.getWidth(); }
         u32 getDisplayHeight() const noexcept { return m_display.getHeight(); }
 
@@ -42,11 +45,13 @@ namespace UI {
         void renderOAuthModal();
         void renderOperationModal();
         void renderHelpModal();
+        void renderUpdateModal();
 
         Core::StateMachine& m_stateMachine;
         Core::SyncEngine& m_engine;
         Network::DriveClient& m_client;
         Storage::SaveManager& m_saveManager;
+        Network::Updater& m_updater;
         Network::OAuthManager m_oauth;
 
         Display m_display;
@@ -58,6 +63,13 @@ namespace UI {
         int m_settingsOption;
         std::array<FooterHitBox, 4> m_settingsFooterHits{};
         size_t m_settingsFooterHitCount;
+
+        int m_updateModalFocus;
+        bool m_updateDismissedThisSession;
+        bool m_exitForReload;
+        Core::Screen m_updateReturnScreen;
+        Rect m_updatePrimaryBtn{};
+        Rect m_updateSecondaryBtn{};
     };
 
 } // namespace UI

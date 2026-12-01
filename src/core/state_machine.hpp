@@ -10,7 +10,8 @@ namespace Core {
         SETTINGS,
         OAUTH_MODAL,
         OPERATION_PROGRESS,
-        HELP_MODAL
+        HELP_MODAL,
+        UPDATE_MODAL
     };
 
     enum class OperationType {

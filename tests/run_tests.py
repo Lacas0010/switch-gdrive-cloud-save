@@ -29,14 +29,16 @@ def run_cpp_unit_tests():
     target = os.path.join(unit_dir, "run_unit_tests")
 
     cmd = [
-        cxx, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-O2",
+        cxx, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-DUPDATER_NO_CURL", "-O2",
         f"-I{src_dir}", f"-I{unit_dir}",
         os.path.join(unit_dir, "test_main.cpp"),
         os.path.join(unit_dir, "test_timestamp.cpp"),
         os.path.join(unit_dir, "test_crc32_zip.cpp"),
         os.path.join(unit_dir, "test_sync_decision.cpp"),
         os.path.join(unit_dir, "test_rollback.cpp"),
+        os.path.join(unit_dir, "test_updater.cpp"),
         os.path.join(src_dir, "storage", "zip_util.cpp"),
+        os.path.join(src_dir, "network", "updater.cpp"),
         os.path.join(src_dir, "utils", "time_util.cpp"),
         os.path.join(src_dir, "utils", "log.cpp"),
         "-lz", "-o", target

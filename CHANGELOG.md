@@ -4,6 +4,16 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.2.1] - 2026-12-01
+
+### Added
+- **Auto-Updater Nativo (`Network::Updater`):** Verificação assíncrona de novas releases diretamente na API oficial do GitHub (`Lacas0010/switch-gdrive-cloud-save`), com resolução dinâmica do caminho em execução via `argv[0]` e suporte a carregamento automático pós-update via `envSetNextLoad`.
+- **Comparação SemVer Anti-Downgrade & Streaming Seguro:** Parsing de versão semântica (`vX.Y.Z`) garantindo atualizações apenas quando `remote > current`, download em streaming com cancelamento em tempo real (`(B)`) e validação binária estrita do cabeçalho `NRO0` (compatível com seção `ASET` anexada).
+- **Substituição Atômica com Rollback:** Troca segura em cartão SD via `<target>.tmp` e `<target>.bak`, restaurando automaticamente a versão anterior em caso de erro e limpando artefatos órfãos no boot.
+- **Integração UI/UX Horizon OS Native:** Modal dedicado `UPDATE_MODAL` com comparativo de versões, tamanho do download, notas da release, barra de progresso `#00C3E3`, suporte a Touchscreen e opção manual **Verificar Atualizações** em **Configurações (`[-]`)**.
+
+---
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

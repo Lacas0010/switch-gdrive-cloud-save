@@ -23,7 +23,7 @@ echo ">>> [CAMADA 1] Compilando e Executando Testes Unitarios em C++..."
 if [ -n "$CXX_COMPILER" ]; then
     echo "Usando compilador: $CXX_COMPILER"
     cd "${SCRIPT_DIR}/unit"
-    $CXX_COMPILER -std=c++17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -O2 \
+    $CXX_COMPILER -std=c++17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -DUPDATER_NO_CURL -O2 \
         -I"${ROOT_DIR}/src" \
         -I"${SCRIPT_DIR}/unit" \
         -I"${ROOT_DIR}/source" \
@@ -32,15 +32,17 @@ if [ -n "$CXX_COMPILER" ]; then
         test_crc32_zip.cpp \
         test_sync_decision.cpp \
         test_rollback.cpp \
+        test_updater.cpp \
         "${ROOT_DIR}/source/ZipHelper.cpp" \
         "${ROOT_DIR}/src/storage/zip_util.cpp" \
+        "${ROOT_DIR}/src/network/updater.cpp" \
         "${ROOT_DIR}/src/utils/time_util.cpp" \
         "${ROOT_DIR}/src/utils/log.cpp" \
         -lz -o run_unit_tests
 
     ./run_unit_tests
     rm -f run_unit_tests *.o
-    rm -rf tests_tmp_zip tests_tmp_rollback
+    rm -rf tests_tmp_zip tests_tmp_rollback tests_tmp_updater
     echo "[CAMADA 1] Testes Unitarios C++ CONCLUIDOS COM SUCESSO."
 else
     echo "[AVISO] Compilador C++ (g++/clang++) nao encontrado no ambiente host."

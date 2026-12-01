@@ -2,22 +2,25 @@
 #include "core/state_machine.hpp"
 #include "core/sync_engine.hpp"
 #include "network/drive_client.hpp"
+#include "network/updater.hpp"
 #include "storage/save_manager.hpp"
 #include "ui/ui_manager.hpp"
 #include "utils/log.hpp"
 #include <cstdio>
+#include <string>
 
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
 
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    const char* rawArgv0 = (argc > 0 && argv != nullptr) ? argv[0] : nullptr;
+    std::string selfNroPath = Network::Updater::resolveExecutablePath(rawArgv0);
 
-    // Inicializa subsistemas básicos com RAII estrito
+    // Inicializa subsistemas básicos com RAII estrito e limpa artefatos órfãos do updater
     Utils::Logger::init();
     Utils::Logger::log("MAIN", "Iniciando Google Drive Cloud Save Suite (gdrive-sync)");
+    Network::Updater::cleanupOrphanArtifacts(selfNroPath);
 
 #ifdef __SWITCH__
     // Serviços de idioma do sistema e rede (essenciais para NACP e DNS/libcurl)
@@ -53,7 +56,8 @@ int main(int argc, char* argv[]) {
         Network::DriveClient driveClient;
         Storage::SaveManager saveManager;
         Core::SyncEngine syncEngine(driveClient, saveManager, stateMachine);
-        UI::UIManager uiManager(stateMachine, syncEngine, driveClient, saveManager);
+        Network::Updater updater(selfNroPath);
+        UI::UIManager uiManager(stateMachine, syncEngine, driveClient, saveManager, updater);
 
         if (!uiManager.init()) {
             Utils::Logger::log("MAIN", "Falha crítica ao inicializar renderizador gráfico.");
@@ -109,6 +113,10 @@ int main(int argc, char* argv[]) {
             }
 
             uiManager.update();
+            if (uiManager.shouldExitForReload()) {
+                Utils::Logger::log("MAIN", "Reiniciando aplicativo para nova versão via envSetNextLoad.");
+                break;
+            }
             uiManager.render();
 
             svcSleepThread(16'000'000ULL); // 16ms = ~60 FPS e yield para o scheduler do Horizon OS
@@ -121,6 +129,10 @@ int main(int argc, char* argv[]) {
         // Mock loop de teste de desktop
         for (int frame = 0; frame < 5; ++frame) {
             uiManager.update();
+            if (uiManager.shouldExitForReload()) {
+                Utils::Logger::log("MAIN", "Reiniciando aplicativo para nova versão via envSetNextLoad.");
+                break;
+            }
             uiManager.render();
         }
 #endif

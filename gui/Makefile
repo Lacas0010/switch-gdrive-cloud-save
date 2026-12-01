@@ -18,11 +18,11 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.2.0
+APP_VERSION     := 0.2.1
 
 ARCH            := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-DEFINES         := -D__SWITCH__
+DEFINES         := -D__SWITCH__ -DAPP_VERSION_STR=\"$(APP_VERSION)\"
 
 CFLAGS          := -g -Wall -O2 -ffunction-sections -fdata-sections \
                    $(ARCH) $(DEFINES)
@@ -50,6 +50,7 @@ CPPFILES        := ../src/main.cpp \
                    ../src/core/sync_engine.cpp \
                    ../src/network/drive_client.cpp \
                    ../src/network/oauth_manager.cpp \
+                   ../src/network/updater.cpp \
                    ../src/storage/save_manager.cpp \
                    ../src/storage/zip_util.cpp \
                    ../src/ui/font_renderer.cpp \
@@ -120,6 +121,10 @@ drive_client.o: $(TOPDIR)/../src/network/drive_client.cpp
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
 oauth_manager.o: $(TOPDIR)/../src/network/oauth_manager.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+updater.o: $(TOPDIR)/../src/network/updater.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
