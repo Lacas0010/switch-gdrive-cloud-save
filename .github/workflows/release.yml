@@ -41,7 +41,7 @@ jobs:
             -v "$GITHUB_WORKSPACE":/workspace \
             -w /workspace \
             devkitpro/devkita64:latest \
-            /bin/bash -c "dkp-pacman -S --noconfirm switch-dev switch-curl switch-mbedtls switch-zlib && make -C gui clean && make -C gui"
+            /bin/bash -c "make -C gui clean && make -C gui"
 
       - name: Verify Compiled Binary
         run: |
