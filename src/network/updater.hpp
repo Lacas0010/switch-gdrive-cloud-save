@@ -85,6 +85,7 @@ namespace Network {
         static SemVer parseSemVer(std::string_view versionStr) noexcept;
         static bool isNewerVersion(std::string_view currentVersion, std::string_view remoteVersion) noexcept;
         static ReleaseInfo parseGitHubReleaseJson(std::string_view json);
+        static std::string formatReleaseNotes(std::string_view raw, size_t maxChars = 4096);
         static bool validateNroFile(const std::string& filePath, uint64_t expectedSize, std::string& outError);
         static bool atomicReplaceFile(const std::string& targetPath, const std::string& tmpPath, std::string& outError);
         static void cleanupOrphanArtifacts(const std::string& targetNroPath);

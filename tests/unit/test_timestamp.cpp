@@ -6,7 +6,7 @@
 
 // Reutiliza o algoritmo Howard Hinnant (estritamente UTC) do GDriveClient
 static inline int64_t daysFromCivilUtc(int y, unsigned m, unsigned d) noexcept {
-    y -= (m <= 2);
+    y -= (m <= 2) ? 1 : 0;
     const int era = (y >= 0 ? y : y - 399) / 400;
     const unsigned yoe = static_cast<unsigned>(y - era * 400);
     const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;

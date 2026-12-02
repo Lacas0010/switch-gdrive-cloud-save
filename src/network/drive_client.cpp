@@ -1,11 +1,15 @@
 #include "drive_client.hpp"
+#include "curl_session.hpp"
+#include "resumable_upload.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 #include <sys/stat.h>
+#include <thread>
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -63,18 +67,258 @@ namespace Network {
             }
             return 0;
         }
+        static size_t headerWriteCallback(char* buffer, size_t size, size_t nitems, void* userdata) {
+            size_t total = size * nitems;
+            auto* hdrs = static_cast<std::string*>(userdata);
+            if (hdrs && buffer && total > 0) {
+                hdrs->append(buffer, total);
+            }
+            return total;
+        }
+
+        static bool findNextJsonObjectSpan(
+            std::string_view json,
+            size_t searchStart,
+            size_t limitEnd,
+            size_t& outObjStart,
+            size_t& outObjEnd
+        ) noexcept {
+            size_t start = json.find('{', searchStart);
+            if (start == std::string_view::npos || start >= limitEnd) {
+                return false;
+            }
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (size_t i = start; i < limitEnd && i < json.size(); ++i) {
+                char c = json[i];
+                if (inString) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (c == '\\') {
+                        escaped = true;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    inString = true;
+                } else if (c == '{') {
+                    ++depth;
+                } else if (c == '}') {
+                    --depth;
+                    if (depth == 0) {
+                        outObjStart = start;
+                        outObjEnd = i;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        static std::string_view extractNestedJsonObject(std::string_view obj, std::string_view key) noexcept {
+            std::string pattern = "\"" + std::string(key) + "\"";
+            size_t pos = obj.find(pattern);
+            if (pos == std::string_view::npos) return {};
+            size_t colon = obj.find(':', pos + pattern.size());
+            if (colon == std::string_view::npos) return {};
+            size_t first = obj.find_first_not_of(" \t\r\n", colon + 1);
+            if (first == std::string_view::npos || obj[first] != '{') return {};
+            size_t s = 0, e = 0;
+            if (!findNextJsonObjectSpan(obj, first, obj.size(), s, e)) return {};
+            return obj.substr(s, e - s + 1);
+        }
+
+        static bool parseHex32(std::string_view hexStr, u32& outVal) noexcept {
+            if (hexStr.empty() || hexStr.size() > 8) return false;
+            u32 val = 0;
+            for (char c : hexStr) {
+                val <<= 4;
+                if (c >= '0' && c <= '9') val |= static_cast<u32>(c - '0');
+                else if (c >= 'a' && c <= 'f') val |= static_cast<u32>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') val |= static_cast<u32>(c - 'A' + 10);
+                else return false;
+            }
+            outVal = val;
+            return true;
+        }
+
+        static std::string buildAppPropertiesJson(u32 crc32, uint64_t uncompressedSize) {
+            char crcBuf[16];
+            std::snprintf(crcBuf, sizeof(crcBuf), "%08X", static_cast<unsigned int>(crc32));
+            return "\"appProperties\": {\"crc32\": \"" + std::string(crcBuf) +
+                   "\", \"uncompressed_size\": \"" + std::to_string(uncompressedSize) +
+                   "\", \"source_device\": \"NintendoSwitch\"}";
+        }
+
+        class CurlResumableTransport final : public IResumableTransport {
+        public:
+            using HandleProvider = std::function<CURL*(std::unique_lock<std::mutex>&)>;
+
+            explicit CurlResumableTransport(HandleProvider acquireFn)
+                : m_acquireFn(std::move(acquireFn)) {}
+
+            ResumableHttpResponse initiateSession(
+                const ResumableInitRequest& req,
+                const std::atomic<bool>* cancelToken
+            ) override {
+                std::unique_lock<std::mutex> lock;
+                CURL* curl = m_acquireFn(lock);
+                ResumableHttpResponse resp;
+                if (!curl) {
+                    resp.networkError = true;
+                    resp.errorText = "Falha ao adquirir handle libcurl.";
+                    return resp;
+                }
+
+                Core::UniqueCurlSlist headers;
+                if (!req.bearerToken.empty()) {
+                    std::string auth = "Authorization: Bearer " + req.bearerToken;
+                    headers.reset(curl_slist_append(headers.release(), auth.c_str()));
+                }
+                headers.reset(curl_slist_append(headers.release(), "Content-Type: application/json; charset=UTF-8"));
+                std::string xType = "X-Upload-Content-Type: " + req.contentType;
+                headers.reset(curl_slist_append(headers.release(), xType.c_str()));
+                std::string xLen = "X-Upload-Content-Length: " + std::to_string(req.totalBytes);
+                headers.reset(curl_slist_append(headers.release(), xLen.c_str()));
+
+                curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
+                if (req.method == "PATCH") {
+                    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
+                } else {
+                    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+                }
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req.metadataJson.data());
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(req.metadataJson.size()));
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+
+                return perform(curl, cancelToken);
+            }
+
+            ResumableHttpResponse uploadChunk(
+                std::string_view sessionUri,
+                const char* data,
+                size_t len,
+                uint64_t offset,
+                uint64_t totalBytes,
+                const std::atomic<bool>* cancelToken
+            ) override {
+                std::unique_lock<std::mutex> lock;
+                CURL* curl = m_acquireFn(lock);
+                ResumableHttpResponse resp;
+                if (!curl) {
+                    resp.networkError = true;
+                    resp.errorText = "Falha ao adquirir handle libcurl.";
+                    return resp;
+                }
+
+                std::string urlStr(sessionUri);
+                std::string contentRange = ResumableUpload::buildContentRangeHeader(offset, offset + len - 1ULL, totalBytes);
+                Core::UniqueCurlSlist headers;
+                headers.reset(curl_slist_append(headers.release(), contentRange.c_str()));
+
+                curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(len));
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+
+                return perform(curl, cancelToken);
+            }
+
+            ResumableHttpResponse queryStatus(
+                std::string_view sessionUri,
+                uint64_t totalBytes,
+                const std::atomic<bool>* cancelToken
+            ) override {
+                std::unique_lock<std::mutex> lock;
+                CURL* curl = m_acquireFn(lock);
+                ResumableHttpResponse resp;
+                if (!curl) {
+                    resp.networkError = true;
+                    resp.errorText = "Falha ao adquirir handle libcurl.";
+                    return resp;
+                }
+
+                std::string urlStr(sessionUri);
+                std::string contentRange = ResumableUpload::buildStatusQueryRangeHeader(totalBytes);
+                Core::UniqueCurlSlist headers;
+                headers.reset(curl_slist_append(headers.release(), "Content-Length: 0"));
+                headers.reset(curl_slist_append(headers.release(), contentRange.c_str()));
+
+                curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+
+                return perform(curl, cancelToken);
+            }
+
+            void sleepBackoffMs(int ms) override {
+                if (ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                }
+            }
+
+        private:
+            static ResumableHttpResponse perform(CURL* curl, const std::atomic<bool>* cancelToken) {
+                ResumableHttpResponse resp;
+                CurlProgressData progData{cancelToken, nullptr};
+
+                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stringWriteCallback);
+                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+                curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerWriteCallback);
+                curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp.rawHeaders);
+                curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
+                curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progData);
+                curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+
+                CURLcode rc = curl_easy_perform(curl);
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.httpStatus);
+                if (rc == CURLE_ABORTED_BY_CALLBACK) {
+                    resp.aborted = true;
+                    resp.errorText = "Upload cancelado";
+                } else if (rc != CURLE_OK) {
+                    resp.networkError = true;
+                    resp.errorText = curl_easy_strerror(rc);
+                }
+                return resp;
+            }
+
+            HandleProvider m_acquireFn;
+        };
     }
 
     DriveClient::DriveClient()
         : m_folderName("Switch Saves"),
           m_configFilePath("sdmc:/config/gdrive-sync/config.json") {
         curl_global_init(CURL_GLOBAL_DEFAULT);
+        m_easyHandle.reset(curl_easy_init());
         loadConfig();
     }
 
     DriveClient::~DriveClient() {
         saveConfig();
+        {
+            std::lock_guard<std::mutex> curlLock(m_curlMutex);
+            m_easyHandle.reset();
+        }
         curl_global_cleanup();
+    }
+
+    CURL* DriveClient::acquireReusableEasyHandle() {
+        if (!m_easyHandle) {
+            m_easyHandle.reset(curl_easy_init());
+        } else {
+            curl_easy_reset(m_easyHandle.get());
+        }
+        if (m_easyHandle) {
+            applyReusableCurlDefaults(m_easyHandle.get());
+        }
+        return m_easyHandle.get();
     }
 
     std::string DriveClient::urlEncode(std::string_view value) {
@@ -134,6 +378,15 @@ namespace Network {
         m_accessToken = extractJsonString(content, "access_token");
         m_refreshToken = extractJsonString(content, "refresh_token");
 
+        std::string maxSnapStr = extractJsonString(content, "max_snapshots");
+        if (!maxSnapStr.empty()) {
+            char* endPtr = nullptr;
+            long parsed = std::strtol(maxSnapStr.c_str(), &endPtr, 10);
+            if (endPtr != maxSnapStr.c_str()) {
+                m_maxSnapshots = (parsed < 0) ? 0 : static_cast<int>(parsed);
+            }
+        }
+
         return true;
     }
 
@@ -151,7 +404,8 @@ namespace Network {
         std::fprintf(fp.get(), "  \"client_id\": \"%s\",\n", m_clientId.c_str());
         std::fprintf(fp.get(), "  \"client_secret\": \"%s\",\n", m_clientSecret.c_str());
         std::fprintf(fp.get(), "  \"access_token\": \"%s\",\n", m_accessToken.c_str());
-        std::fprintf(fp.get(), "  \"refresh_token\": \"%s\"\n", m_refreshToken.c_str());
+        std::fprintf(fp.get(), "  \"refresh_token\": \"%s\",\n", m_refreshToken.c_str());
+        std::fprintf(fp.get(), "  \"max_snapshots\": %d\n", m_maxSnapshots);
         std::fprintf(fp.get(), "}\n");
         return true;
     }
@@ -167,13 +421,7 @@ namespace Network {
     ) {
         CurlProgressData progData{cancelToken, nullptr};
 
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 15L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-
+        applyReusableCurlDefaults(curl);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progData);
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -191,21 +439,22 @@ namespace Network {
         std::string_view bearerToken,
         const std::atomic<bool>* cancelToken
     ) {
-        Core::UniqueCurl curl(curl_easy_init());
+        std::lock_guard<std::mutex> curlLock(m_curlMutex);
+        CURL* curl = acquireReusableEasyHandle();
         if (!curl) return "";
 
         std::string urlStr(url);
         std::string resp;
-        curl_easy_setopt(curl.get(), CURLOPT_URL, urlStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
 
         Core::UniqueCurlSlist headers;
         if (!bearerToken.empty()) {
             std::string authHdr = "Authorization: Bearer " + std::string(bearerToken);
             headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
-            curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
         }
 
-        CURLcode res = executeCurlRequest(curl.get(), &resp, cancelToken);
+        CURLcode res = executeCurlRequest(curl, &resp, cancelToken);
         return (res == CURLE_OK) ? resp : "";
     }
 
@@ -215,16 +464,17 @@ namespace Network {
         std::string_view bearerToken,
         const std::atomic<bool>* cancelToken
     ) {
-        Core::UniqueCurl curl(curl_easy_init());
+        std::lock_guard<std::mutex> curlLock(m_curlMutex);
+        CURL* curl = acquireReusableEasyHandle();
         if (!curl) return "";
 
         std::string urlStr(url);
         std::string postStr(postData);
         std::string resp;
 
-        curl_easy_setopt(curl.get(), CURLOPT_URL, urlStr.c_str());
-        curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
-        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, postStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postStr.c_str());
 
         Core::UniqueCurlSlist headers;
         if (!postStr.empty() && postStr.front() == '{') {
@@ -236,9 +486,9 @@ namespace Network {
             std::string authHdr = "Authorization: Bearer " + std::string(bearerToken);
             headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
         }
-        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
 
-        CURLcode res = executeCurlRequest(curl.get(), &resp, cancelToken);
+        CURLcode res = executeCurlRequest(curl, &resp, cancelToken);
         return (res == CURLE_OK) ? resp : "";
     }
 
@@ -248,16 +498,17 @@ namespace Network {
         std::string_view bearerToken,
         const std::atomic<bool>* cancelToken
     ) {
-        Core::UniqueCurl curl(curl_easy_init());
+        std::lock_guard<std::mutex> curlLock(m_curlMutex);
+        CURL* curl = acquireReusableEasyHandle();
         if (!curl) return "";
 
         std::string urlStr(url);
         std::string jsonStr(patchJson);
         std::string resp;
 
-        curl_easy_setopt(curl.get(), CURLOPT_URL, urlStr.c_str());
-        curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, "PATCH");
-        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, jsonStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonStr.c_str());
 
         Core::UniqueCurlSlist headers;
         headers.reset(curl_slist_append(headers.release(), "Content-Type: application/json; charset=UTF-8"));
@@ -265,10 +516,45 @@ namespace Network {
             std::string authHdr = "Authorization: Bearer " + std::string(bearerToken);
             headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
         }
-        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
 
-        CURLcode res = executeCurlRequest(curl.get(), &resp, cancelToken);
+        CURLcode res = executeCurlRequest(curl, &resp, cancelToken);
         return (res == CURLE_OK) ? resp : "";
+    }
+
+    bool DriveClient::httpDelete(
+        std::string_view url,
+        std::string_view bearerToken,
+        const std::atomic<bool>* cancelToken
+    ) {
+        std::lock_guard<std::mutex> curlLock(m_curlMutex);
+        CURL* curl = acquireReusableEasyHandle();
+        if (!curl) return false;
+
+        std::string urlStr(url);
+        std::string resp;
+        curl_easy_setopt(curl, CURLOPT_URL, urlStr.c_str());
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+
+        Core::UniqueCurlSlist headers;
+        if (!bearerToken.empty()) {
+            std::string authHdr = "Authorization: Bearer " + std::string(bearerToken);
+            headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+        }
+
+        CURLcode res = executeCurlRequest(curl, &resp, cancelToken);
+        if (res != CURLE_OK) return false;
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+        return (httpCode == 0 || (httpCode >= 200 && httpCode < 300) || httpCode == 404);
+    }
+
+    bool DriveClient::deleteFile(std::string_view fileId, const std::atomic<bool>* cancelToken) {
+        if (fileId.empty()) return false;
+        if (!refreshAccessToken(nullptr, cancelToken)) return false;
+        std::string url = "https://www.googleapis.com/drive/v3/files/" + std::string(fileId);
+        return httpDelete(url, m_accessToken, cancelToken);
     }
 
     bool DriveClient::refreshAccessToken(std::string* outError, const std::atomic<bool>* cancelToken) {
@@ -441,8 +727,14 @@ namespace Network {
         std::time_t timestampUtc,
         const std::atomic<bool>* cancelToken,
         ProgressCallback onProgress,
-        std::string* outError
+        std::string* outError,
+        uint64_t uncompressedSize,
+        std::string* outRootFileId,
+        std::string* outSnapshotFileId
     ) {
+        if (outRootFileId) outRootFileId->clear();
+        if (outSnapshotFileId) outSnapshotFileId->clear();
+
         if (!refreshAccessToken(outError, cancelToken)) {
             return false;
         }
@@ -460,80 +752,136 @@ namespace Network {
         std::string accountFolderId = ensureSubFolderExists(accountUid, titleFolderId, cancelToken);
 
         std::string zipStr(zipFilePath);
-        auto fp = Core::openFile(zipStr.c_str(), "rb");
-        if (!fp) {
+        struct stat zipStat{};
+        if (stat(zipStr.c_str(), &zipStat) != 0 || zipStat.st_size <= 0) {
             if (outError) *outError = "Arquivo ZIP local inacessível para upload";
             return false;
         }
-        std::fseek(fp.get(), 0, SEEK_END);
-        size_t fileSize = static_cast<size_t>(std::ftell(fp.get()));
-        std::fseek(fp.get(), 0, SEEK_SET);
-
-        std::vector<char> fileBuffer(fileSize);
-        if (std::fread(fileBuffer.data(), 1, fileSize, fp.get()) != fileSize) {
-            if (outError) *outError = "Falha na leitura do arquivo ZIP local";
-            return false;
-        }
-        fp.reset();
+        uint64_t fileSize = static_cast<uint64_t>(zipStat.st_size);
+        std::string appPropsJson = buildAppPropertiesJson(crc32, uncompressedSize);
 
         // 1. Envio do Arquivo Raiz Mutável: Switch Saves/save_<TitleID>.zip
         std::string rootFileName = "save_" + std::string(tidHex) + ".zip";
         std::string existingRootFileId = findFileInFolder(rootFileName, rootFolderId, cancelToken);
 
-        Core::UniqueCurl curl(curl_easy_init());
-        if (!curl) return false;
+        auto sendDriveFile = [&](
+            std::string_view fileName,
+            std::string_view parentId,
+            std::string_view existingFileId,
+            ProgressCallback stepProgress,
+            std::string* stepErr,
+            std::string* outUploadedId
+        ) -> bool {
+            std::string metaJson = existingFileId.empty()
+                ? ("{\"name\": \"" + std::string(fileName) + "\", \"parents\": [\"" + std::string(parentId) + "\"], " + appPropsJson + "}")
+                : ("{\"name\": \"" + std::string(fileName) + "\", " + appPropsJson + "}");
 
-        std::string response;
-        Core::UniqueCurlSlist headers;
-        std::string authHdr = "Authorization: Bearer " + m_accessToken;
-        headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
+            if (fileSize >= kResumableUploadThresholdBytes) {
+                CurlResumableTransport transport([this](std::unique_lock<std::mutex>& outLock) -> CURL* {
+                    outLock = std::unique_lock<std::mutex>(m_curlMutex);
+                    return acquireReusableEasyHandle();
+                });
 
-        if (!existingRootFileId.empty()) {
-            // PATCH no arquivo raiz existente
-            std::string patchUrl = "https://www.googleapis.com/upload/drive/v3/files/" + existingRootFileId + "?uploadType=media";
-            curl_easy_setopt(curl.get(), CURLOPT_URL, patchUrl.c_str());
-            curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, "PATCH");
-            headers.reset(curl_slist_append(headers.release(), "Content-Type: application/zip"));
-        } else {
-            // POST multipart para novo arquivo
-            std::string postUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
-            curl_easy_setopt(curl.get(), CURLOPT_URL, postUrl.c_str());
-            curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
+                ResumableInitRequest initReq;
+                if (!existingFileId.empty()) {
+                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=resumable";
+                    initReq.method = "PATCH";
+                } else {
+                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable";
+                    initReq.method = "POST";
+                }
+                initReq.metadataJson = metaJson;
+                initReq.bearerToken = m_accessToken;
+                initReq.contentType = "application/zip";
+                initReq.totalBytes = fileSize;
+
+                auto resUp = ResumableUpload::execute(
+                    zipStr,
+                    initReq,
+                    transport,
+                    cancelToken,
+                    std::move(stepProgress)
+                );
+                if (!resUp.success) {
+                    if (stepErr) *stepErr = resUp.errorMessage;
+                    return false;
+                }
+                if (outUploadedId) {
+                    *outUploadedId = !resUp.fileId.empty() ? resUp.fileId : std::string(existingFileId);
+                }
+                return true;
+            }
+
+            auto fp = Core::openFile(zipStr.c_str(), "rb");
+            if (!fp) {
+                if (stepErr) *stepErr = "Arquivo ZIP local inacessível para upload";
+                return false;
+            }
+            std::vector<char> fileBuffer(static_cast<size_t>(fileSize));
+            if (std::fread(fileBuffer.data(), 1, static_cast<size_t>(fileSize), fp.get()) != static_cast<size_t>(fileSize)) {
+                if (stepErr) *stepErr = "Falha na leitura do arquivo ZIP local";
+                return false;
+            }
+            fp.reset();
+
+            std::lock_guard<std::mutex> curlLock(m_curlMutex);
+            CURL* curl = acquireReusableEasyHandle();
+            if (!curl) return false;
+
+            std::string response;
+            Core::UniqueCurlSlist headers;
+            std::string authHdr = "Authorization: Bearer " + m_accessToken;
+            headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
             headers.reset(curl_slist_append(headers.release(), "Content-Type: multipart/related; boundary=\"foo_bar_baz\""));
-        }
 
-        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+            if (!existingFileId.empty()) {
+                std::string patchUrl = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=multipart";
+                curl_easy_setopt(curl, CURLOPT_URL, patchUrl.c_str());
+                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
+            } else {
+                std::string postUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
+                curl_easy_setopt(curl, CURLOPT_URL, postUrl.c_str());
+                curl_easy_setopt(curl, CURLOPT_POST, 1L);
+            }
 
-        // Monta payload
-        std::string uploadPayload;
-        if (existingRootFileId.empty()) {
-            uploadPayload = "--foo_bar_baz\r\n"
-                            "Content-Type: application/json; charset=UTF-8\r\n\r\n"
-                            "{\"name\": \"" + rootFileName + "\", \"parents\": [\"" + rootFolderId + "\"]}\r\n\r\n"
-                            "--foo_bar_baz\r\n"
-                            "Content-Type: application/zip\r\n\r\n";
-            uploadPayload.append(fileBuffer.data(), fileSize);
+            std::string uploadPayload =
+                "--foo_bar_baz\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
+                metaJson +
+                "\r\n\r\n--foo_bar_baz\r\n"
+                "Content-Type: application/zip\r\n\r\n";
+            uploadPayload.append(fileBuffer.data(), fileBuffer.size());
             uploadPayload += "\r\n--foo_bar_baz--";
-        } else {
-            uploadPayload.assign(fileBuffer.data(), fileSize);
-        }
 
-        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, uploadPayload.data());
-        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(uploadPayload.size()));
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, uploadPayload.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(uploadPayload.size()));
 
-        CurlProgressData progData{cancelToken, onProgress};
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &progData);
-        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+            CurlProgressData progData{cancelToken, stepProgress};
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progData);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, stringWriteCallback);
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stringWriteCallback);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-        CURLcode res = curl_easy_perform(curl.get());
-        if (res != CURLE_OK) {
-            if (outError) *outError = (res == CURLE_ABORTED_BY_CALLBACK) ? "Upload cancelado" : curl_easy_strerror(res);
+            CURLcode res = curl_easy_perform(curl);
+            if (res != CURLE_OK) {
+                if (stepErr) *stepErr = (res == CURLE_ABORTED_BY_CALLBACK) ? "Upload cancelado" : curl_easy_strerror(res);
+                return false;
+            }
+            if (outUploadedId) {
+                std::string parsedId = extractJsonString(response, "id");
+                *outUploadedId = !parsedId.empty() ? parsedId : std::string(existingFileId);
+            }
+            return true;
+        };
+
+        std::string uploadedRootId;
+        if (!sendDriveFile(rootFileName, rootFolderId, existingRootFileId, std::move(onProgress), outError, &uploadedRootId)) {
             return false;
         }
+        if (outRootFileId) *outRootFileId = uploadedRootId;
 
         // 2. Envio do Snapshot Append-Only Versionado:
         // Switch Saves/<TitleID>/<AccountUid>/<TitleID>_<AccountUid>_<TimestampUTC>_<CRC32>.zip
@@ -542,32 +890,9 @@ namespace Network {
                       tidHex, static_cast<int>(accountUid.size()), accountUid.data(),
                       static_cast<long long>(timestampUtc), crc32);
 
-        Core::UniqueCurl snapCurl(curl_easy_init());
-        if (snapCurl) {
-            std::string snapResp;
-            Core::UniqueCurlSlist snapHeaders;
-            snapHeaders.reset(curl_slist_append(snapHeaders.release(), authHdr.c_str()));
-            snapHeaders.reset(curl_slist_append(snapHeaders.release(), "Content-Type: multipart/related; boundary=\"snap_bound\""));
-
-            std::string snapPayload = "--snap_bound\r\n"
-                                      "Content-Type: application/json; charset=UTF-8\r\n\r\n"
-                                      "{\"name\": \"" + std::string(snapFileName) + "\", \"parents\": [\"" + accountFolderId + "\"]}\r\n\r\n"
-                                      "--snap_bound\r\n"
-                                      "Content-Type: application/zip\r\n\r\n";
-            snapPayload.append(fileBuffer.data(), fileSize);
-            snapPayload += "\r\n--snap_bound--";
-
-            curl_easy_setopt(snapCurl.get(), CURLOPT_URL, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart");
-            curl_easy_setopt(snapCurl.get(), CURLOPT_POST, 1L);
-            curl_easy_setopt(snapCurl.get(), CURLOPT_HTTPHEADER, snapHeaders.get());
-            curl_easy_setopt(snapCurl.get(), CURLOPT_POSTFIELDS, snapPayload.data());
-            curl_easy_setopt(snapCurl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(snapPayload.size()));
-            curl_easy_setopt(snapCurl.get(), CURLOPT_WRITEFUNCTION, stringWriteCallback);
-            curl_easy_setopt(snapCurl.get(), CURLOPT_WRITEDATA, &snapResp);
-
-            curl_easy_perform(snapCurl.get());
-        }
-
+        std::string uploadedSnapId;
+        sendDriveFile(snapFileName, accountFolderId, "", nullptr, nullptr, &uploadedSnapId);
+        if (outSnapshotFileId) *outSnapshotFileId = uploadedSnapId;
         return true;
     }
 
@@ -589,26 +914,27 @@ namespace Network {
             return false;
         }
 
-        Core::UniqueCurl curl(curl_easy_init());
+        std::lock_guard<std::mutex> curlLock(m_curlMutex);
+        CURL* curl = acquireReusableEasyHandle();
         if (!curl) return false;
 
         std::string url = "https://www.googleapis.com/drive/v3/files/" + std::string(fileId) + "?alt=media";
-        curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 
         Core::UniqueCurlSlist headers;
         std::string authHdr = "Authorization: Bearer " + m_accessToken;
         headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
-        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
 
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, fileWriteCallback);
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, fp.get());
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fileWriteCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp.get());
 
         CurlProgressData progData{cancelToken, onProgress};
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &progData);
-        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progData);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
-        CURLcode res = executeCurlRequest(curl.get(), nullptr, cancelToken);
+        CURLcode res = executeCurlRequest(curl, nullptr, cancelToken);
         fp.reset();
 
         if (res != CURLE_OK) {
@@ -620,29 +946,20 @@ namespace Network {
         return true;
     }
 
-    std::vector<DriveFileInfo> DriveClient::listDriveSaves(std::string* outError, const std::atomic<bool>* cancelToken) {
+    std::vector<DriveFileInfo> DriveClient::parseDriveFilesListResponse(std::string_view resp) {
         std::vector<DriveFileInfo> results;
-        if (!refreshAccessToken(outError, cancelToken)) {
+        size_t filesPos = resp.find("\"files\"");
+        size_t arrStart = (filesPos != std::string_view::npos) ? resp.find('[', filesPos) : std::string_view::npos;
+        size_t arrEnd = (arrStart != std::string_view::npos) ? resp.rfind(']') : std::string_view::npos;
+        if (arrStart == std::string_view::npos || arrEnd == std::string_view::npos || arrEnd <= arrStart) {
             return results;
         }
 
-        std::string folderId = ensureFolderExists(m_folderName, cancelToken);
-        if (folderId.empty()) return results;
-
-        std::string q = "'" + folderId + "' in parents and trashed=false";
-        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
-                          "&fields=" + urlEncode("files(id,name,modifiedTime,size)") + "&pageSize=100";
-
-        std::string resp = httpGet(url, m_accessToken, cancelToken);
-        size_t filesPos = resp.find("\"files\"");
-        size_t arrStart = (filesPos != std::string::npos) ? resp.find('[', filesPos) : std::string::npos;
-        size_t arrEnd = (arrStart != std::string::npos) ? resp.rfind(']') : std::string::npos;
-        size_t cur = (arrStart != std::string::npos) ? (arrStart + 1) : std::string::npos;
-        while (cur != std::string::npos && cur < arrEnd && (cur = resp.find('{', cur)) != std::string::npos && cur < arrEnd) {
-            size_t objEnd = resp.find('}', cur);
-            if (objEnd == std::string::npos || objEnd > arrEnd) break;
-
-            std::string_view obj = std::string_view(resp).substr(cur, objEnd - cur + 1);
+        size_t cur = arrStart + 1;
+        size_t objStart = 0;
+        size_t objEnd = 0;
+        while (findNextJsonObjectSpan(resp, cur, arrEnd, objStart, objEnd)) {
+            std::string_view obj = resp.substr(objStart, objEnd - objStart + 1);
             DriveFileInfo info;
             info.id = extractJsonString(obj, "id");
             info.name = extractJsonString(obj, "name");
@@ -653,6 +970,21 @@ namespace Network {
                 info.size = static_cast<size_t>(std::strtoull(szStr.c_str(), nullptr, 10));
             }
 
+            std::string_view appObj = extractNestedJsonObject(obj, "appProperties");
+            if (!appObj.empty()) {
+                std::string crcHex = extractJsonString(appObj, "crc32");
+                u32 parsedCrc = 0;
+                if (parseHex32(crcHex, parsedCrc)) {
+                    info.appCrc32 = parsedCrc;
+                    info.hasAppCrc32 = true;
+                }
+                std::string uncompStr = extractJsonString(appObj, "uncompressed_size");
+                if (!uncompStr.empty()) {
+                    info.appUncompressedSize = static_cast<uint64_t>(std::strtoull(uncompStr.c_str(), nullptr, 10));
+                }
+                info.appSourceDevice = extractJsonString(appObj, "source_device");
+            }
+
             unsigned long long tid = 0;
             if (std::sscanf(info.name.c_str(), "save_%llx.zip", &tid) == 1 ||
                 std::sscanf(info.name.c_str(), "save_%llX.zip", &tid) == 1) {
@@ -660,12 +992,27 @@ namespace Network {
             }
 
             if (!info.id.empty() && !info.name.empty()) {
-                results.push_back(info);
+                results.push_back(std::move(info));
             }
             cur = objEnd + 1;
         }
-
         return results;
+    }
+
+    std::vector<DriveFileInfo> DriveClient::listDriveSaves(std::string* outError, const std::atomic<bool>* cancelToken) {
+        if (!refreshAccessToken(outError, cancelToken)) {
+            return {};
+        }
+
+        std::string folderId = ensureFolderExists(m_folderName, cancelToken);
+        if (folderId.empty()) return {};
+
+        std::string q = "'" + folderId + "' in parents and trashed=false";
+        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
+                          "&fields=" + urlEncode("files(id,name,modifiedTime,size,appProperties)") + "&pageSize=100";
+
+        std::string resp = httpGet(url, m_accessToken, cancelToken);
+        return parseDriveFilesListResponse(resp);
     }
 
     std::vector<DriveSnapshotVersion> DriveClient::listGameVersions(
@@ -689,7 +1036,7 @@ namespace Network {
 
         std::string q = "'" + accountFolderId + "' in parents and trashed=false";
         std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
-                          "&fields=" + urlEncode("files(id,name,modifiedTime,size)") +
+                          "&fields=" + urlEncode("files(id,name,modifiedTime,size,appProperties)") +
                           "&orderBy=" + urlEncode("modifiedTime desc");
 
         std::string resp = httpGet(url, m_accessToken, cancelToken);
@@ -697,11 +1044,11 @@ namespace Network {
         size_t arrStart = (filesPos != std::string::npos) ? resp.find('[', filesPos) : std::string::npos;
         size_t arrEnd = (arrStart != std::string::npos) ? resp.rfind(']') : std::string::npos;
         size_t cur = (arrStart != std::string::npos) ? (arrStart + 1) : std::string::npos;
-        while (cur != std::string::npos && cur < arrEnd && (cur = resp.find('{', cur)) != std::string::npos && cur < arrEnd) {
-            size_t objEnd = resp.find('}', cur);
-            if (objEnd == std::string::npos || objEnd > arrEnd) break;
-
-            std::string_view obj = std::string_view(resp).substr(cur, objEnd - cur + 1);
+        size_t objStart = 0;
+        size_t objEnd = 0;
+        while (cur != std::string::npos && arrEnd != std::string::npos &&
+               findNextJsonObjectSpan(resp, cur, arrEnd, objStart, objEnd)) {
+            std::string_view obj = std::string_view(resp).substr(objStart, objEnd - objStart + 1);
             DriveSnapshotVersion ver;
             ver.fileId = extractJsonString(obj, "id");
             ver.fileName = extractJsonString(obj, "name");
@@ -714,6 +1061,14 @@ namespace Network {
                 ver.sizeBytes = static_cast<size_t>(std::strtoull(szStr.c_str(), nullptr, 10));
             }
 
+            std::string_view appObj = extractNestedJsonObject(obj, "appProperties");
+            if (!appObj.empty()) {
+                u32 parsedAppCrc = 0;
+                if (parseHex32(extractJsonString(appObj, "crc32"), parsedAppCrc)) {
+                    ver.crc32 = parsedAppCrc;
+                }
+            }
+
             unsigned long long parsedTid = 0;
             char parsedUid[64] = {0};
             long long parsedTs = 0;
@@ -724,11 +1079,11 @@ namespace Network {
                 ver.titleId = parsedTid;
                 ver.accountUid = parsedUid;
                 if (parsedTs > 0) ver.timestampUtc = static_cast<std::time_t>(parsedTs);
-                ver.crc32 = parsedCrc;
+                if (ver.crc32 == 0) ver.crc32 = parsedCrc;
             }
 
             ver.formattedUtcTime = Utils::TimeUtil::formatUtcDateTime(ver.timestampUtc);
-            versions.push_back(ver);
+            versions.push_back(std::move(ver));
             cur = objEnd + 1;
         }
 

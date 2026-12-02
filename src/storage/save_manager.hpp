@@ -9,6 +9,8 @@
 
 namespace Storage {
 
+    class ISpaceProvider;
+
     struct GameSaveInfo {
         u64 titleId = 0;
         AccountUid uid{};
@@ -49,6 +51,16 @@ namespace Storage {
             u64 titleId,
             const AccountUid& uid,
             std::string_view localZipPath,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
+
+        // Executa restauração em diretórios explícitos com provedor de espaço injetável (usado na suíte e transação local)
+        static TransactionalRestoreResult restoreSaveToDirectory(
+            u64 titleId,
+            std::string_view localZipPath,
+            std::string_view targetSaveDir,
+            std::string_view backupDir,
+            const ISpaceProvider* spaceProvider,
             const std::atomic<bool>* cancelToken = nullptr
         );
 

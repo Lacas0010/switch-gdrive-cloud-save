@@ -1,5 +1,7 @@
 #include "screen_restore.hpp"
 #include "icons.hpp"
+#include "../storage/sync_manifest.hpp"
+#include "../storage/zip_util.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -52,6 +54,7 @@ namespace UI {
 
         m_cancelFetch.store(false, std::memory_order_relaxed);
         m_loading.store(true, std::memory_order_relaxed);
+        m_dataRevision.fetch_add(1, std::memory_order_relaxed);
         m_fetchThread = std::thread(&ScreenRestore::fetchWorker, this);
     }
 
@@ -61,6 +64,8 @@ namespace UI {
 
         AccountUid uid{};
         Storage::SaveManager::getActiveAccount(uid);
+        std::string uidStr = Storage::SaveManager::formatUid(uid);
+        Storage::SyncManifest manifest;
         std::vector<Storage::GameSaveInfo> localSaves = m_saveManager.listAvailableSaves(uid);
         std::unordered_map<u64, Storage::GameSaveInfo> localMap;
         for (const auto& ls : localSaves) {
@@ -89,7 +94,34 @@ namespace UI {
                     cand.localSizeBytes = it->second.sizeBytes;
                     cand.localModifiedTime = it->second.lastModified;
                 }
+
+#ifdef __SWITCH__
+                Core::ScopedMountedSave mountGuard(df.titleId, uid, true);
+                if (mountGuard.isMounted()) {
+                    u32 locCrc = 0;
+                    uint64_t locBytes = 0;
+                    if (Storage::ZipUtil::calculateDirectoryCrc32("save:/", locCrc, locBytes, &m_cancelFetch)) {
+                        cand.hasLocalCrc = true;
+                        cand.localCrc = locCrc;
+                    }
+                }
+#endif
             }
+
+            Storage::ManifestEntry mEntry;
+            bool hasManifest = manifest.getEntry(uidStr, df.titleId, mEntry);
+
+            Core::SyncStateInput evalIn;
+            evalIn.hasLocalSave = cand.hasLocalSave;
+            evalIn.hasLocalCrc = cand.hasLocalCrc;
+            evalIn.localCrc = cand.localCrc;
+            evalIn.hasRemoteCrc = df.hasAppCrc32;
+            evalIn.remoteCrc = df.appCrc32;
+            evalIn.hasLastSyncedCrc = (hasManifest && mEntry.hasCrc);
+            evalIn.lastSyncedCrc = mEntry.lastSyncedCrc32;
+            evalIn.localModifiedTime = cand.localModifiedTime;
+            evalIn.remoteModifiedTime = df.modifiedTime;
+            cand.conflictStatus = Core::evaluateConflictStatus(evalIn);
 
             built.push_back(std::move(cand));
         }
@@ -130,6 +162,23 @@ namespace UI {
         }
 
         m_loading.store(false, std::memory_order_relaxed);
+        m_dataRevision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t ScreenRestore::getStaticStateKey() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        uint64_t h = 14695981039346656037ULL;
+        h = fnv1aMix(h, m_loading.load(std::memory_order_relaxed) ? 1ULL : 0ULL);
+        h = fnv1aMix(h, static_cast<uint64_t>(m_candidates.size()));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_selectedIndex));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_scrollOffset));
+        h = fnv1aMix(h, m_conflictConfirmOpen ? 1ULL : 0ULL);
+        h = fnv1aMix(h, static_cast<uint64_t>(m_conflictConfirmFocus));
+        h = fnv1aMix(h, m_dataRevision.load(std::memory_order_relaxed));
+        h = fnv1aMixStr(h, m_errorMessage);
+        u8 activeFlash = (m_pressFlash.framesLeft > 0) ? m_pressFlash.alphaFor(m_pressFlash.targetId) : 0;
+        h = fnv1aMix(h, (static_cast<uint64_t>(m_pressFlash.targetId) << 8) | static_cast<uint64_t>(activeFlash));
+        return h;
     }
 
     std::string ScreenRestore::formatSize(size_t bytes) {
@@ -161,6 +210,13 @@ namespace UI {
 
     void ScreenRestore::handleInput(u64 kDown) {
 #ifdef __SWITCH__
+        if (m_conflictConfirmOpen) {
+            if (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft |
+                         HidNpadButton_Right | HidNpadButton_StickLRight)) {
+                m_conflictConfirmFocus = (m_conflictConfirmFocus == 0) ? 1 : 0;
+            }
+            return;
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_candidates.empty()) return;
 
@@ -188,8 +244,38 @@ namespace UI {
     RestoreTouchAction ScreenRestore::handleTouch(const TouchEvent& touch) {
         if (!touch.tapped) return RestoreTouchAction::NONE;
 
+        if (m_conflictConfirmOpen) {
+            if (m_conflictConfirmBtn.contains(touch.x, touch.y)) {
+                m_conflictConfirmOpen = false;
+                m_conflictConfirmFocus = 0;
+                return RestoreTouchAction::RESTORE_SELECTED;
+            }
+            if (m_conflictCancelBtn.contains(touch.x, touch.y)) {
+                m_conflictConfirmOpen = false;
+                m_conflictConfirmFocus = 0;
+                return RestoreTouchAction::NONE;
+            }
+            int dispW = static_cast<int>(m_display.getWidth());
+            int dispH = static_cast<int>(m_display.getHeight());
+            int modalW = m_display.s(680);
+            int modalH = m_display.s(310);
+            Rect modalRect{(dispW - modalW) / 2, (dispH - modalH) / 2, modalW, modalH};
+            if (!modalRect.contains(touch.x, touch.y)) {
+                m_conflictConfirmOpen = false;
+                m_conflictConfirmFocus = 0;
+            }
+            return RestoreTouchAction::NONE;
+        }
+
         for (size_t i = 0; i < m_footerHitCount; ++i) {
             if (m_footerHits[i].bounds.contains(touch.x, touch.y)) {
+                if (m_footerHits[i].actionId == static_cast<int>(RestoreTouchAction::RESTORE_SELECTED)) {
+                    auto cand = getSelectedCandidate();
+                    if (cand.conflictStatus == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
+                        openConflictConfirm();
+                        return RestoreTouchAction::NONE;
+                    }
+                }
                 return static_cast<RestoreTouchAction>(m_footerHits[i].actionId);
             }
         }
@@ -236,6 +322,10 @@ namespace UI {
                 m_selectedIndex = i;
                 if (hitRestoreBtn || wasAlreadySelected) {
                     m_pressFlash.trigger(i);
+                    if (m_candidates[static_cast<size_t>(i)].conflictStatus == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
+                        openConflictConfirm();
+                        return RestoreTouchAction::NONE;
+                    }
                     return RestoreTouchAction::RESTORE_SELECTED;
                 }
                 return RestoreTouchAction::NONE;
@@ -245,7 +335,7 @@ namespace UI {
         return RestoreTouchAction::NONE;
     }
 
-    void ScreenRestore::render() {
+    void ScreenRestore::renderStatic() {
         int dispW = static_cast<int>(m_display.getWidth());
         int dispH = static_cast<int>(m_display.getHeight());
         int marginX = m_display.s(30);
@@ -321,9 +411,6 @@ namespace UI {
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(48), "Nenhum save encontrado na pasta configurada do Google Drive.", m_display.s(19), Colors::TEXT_PRIMARY);
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(84), "Realize um Backup Completo na tela inicial ou pressione (X) para atualizar.", m_display.s(15), Colors::TEXT_MUTED);
         } else {
-            Rect targetFocusRect{};
-            bool hasFocusRect = false;
-
             int endIndex = std::min(static_cast<int>(snapshot.size()), scrollOff + kMaxVisible);
             for (int i = scrollOff; i < endIndex; ++i) {
                 int y = startY + (i - scrollOff) * (cardH + spacing);
@@ -331,10 +418,6 @@ namespace UI {
                 const auto& cand = snapshot[static_cast<size_t>(i)];
 
                 m_display.drawElevatedSurface(startX, y, cardW, cardH, radius, isSelected, false, m_pressFlash.alphaFor(i));
-                if (isSelected) {
-                    targetFocusRect = Rect{startX, y, cardW, cardH};
-                    hasFocusRect = true;
-                }
 
                 const auto& meta = m_textures.getGameMetadata(cand.driveFile.titleId);
 
@@ -374,21 +457,20 @@ namespace UI {
                 m_display.drawText(contentX + icoSz + icoGap, btnY + (btnH - btnFontH) / 2 - m_display.sMin1(1), "Restaurar", btnFontH, btnTxt);
 
                 // Pílula de Status Comparativo
-                enum class StatusKind { NEW_FOR_CONSOLE, CLOUD_NEWER, LOCAL_NEWER, IN_SYNC };
-                StatusKind stKind = StatusKind::IN_SYNC;
+                Core::SyncConflictStatus stKind = cand.conflictStatus;
                 std::string_view pillLbl = "Sincronizado";
                 u32 pillAccent = Colors::SUCCESS_TEXT;
 
-                if (!cand.hasLocalSave) {
-                    stKind = StatusKind::NEW_FOR_CONSOLE;
+                if (stKind == Core::SyncConflictStatus::NEW_FOR_CONSOLE) {
                     pillLbl = "Novo no console";
                     pillAccent = Colors::PURPLE_SOFT;
-                } else if (cand.driveFile.modifiedTime > cand.localModifiedTime) {
-                    stKind = StatusKind::CLOUD_NEWER;
+                } else if (stKind == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
+                    pillLbl = "Conflito divergente";
+                    pillAccent = Colors::ERROR;
+                } else if (stKind == Core::SyncConflictStatus::CLOUD_NEWER) {
                     pillLbl = "Nuvem mais nova";
                     pillAccent = Colors::ACTION_CLOUD;
-                } else if (cand.localModifiedTime > cand.driveFile.modifiedTime) {
-                    stKind = StatusKind::LOCAL_NEWER;
+                } else if (stKind == Core::SyncConflictStatus::LOCAL_NEWER) {
                     pillLbl = "Local mais recente";
                     pillAccent = Colors::WARNING;
                 }
@@ -418,12 +500,13 @@ namespace UI {
 
                 int pillIcoCx = pillX + pillPadX + pillIcoSz / 2;
                 int pillIcoCy = pillY + pillH / 2;
-                if (stKind == StatusKind::NEW_FOR_CONSOLE) {
+                if (stKind == Core::SyncConflictStatus::NEW_FOR_CONSOLE) {
                     Icons::drawSparklePlus(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
-                } else if (stKind == StatusKind::CLOUD_NEWER) {
+                } else if (stKind == Core::SyncConflictStatus::CLOUD_NEWER) {
                     Icons::drawCloudDownload(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent,
                                              isSelected ? Colors::CARD_HIGHLIGHT : Colors::CARD_IDLE);
-                } else if (stKind == StatusKind::LOCAL_NEWER) {
+                } else if (stKind == Core::SyncConflictStatus::LOCAL_NEWER ||
+                           stKind == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
                     Icons::drawWarningTriangle(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
                 } else {
                     Icons::drawCheckCircle(m_display, pillIcoCx, pillIcoCy, pillIcoSz, pillAccent);
@@ -461,11 +544,6 @@ namespace UI {
                 }
             }
 
-            if (hasFocusRect) {
-                Rect lerped = m_focusLerp.update(targetFocusRect);
-                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
-            }
-
             if (hasScroll) {
                 int scrollX = dispW - m_display.s(76);
                 int btnW = m_display.s(46);
@@ -492,7 +570,109 @@ namespace UI {
         };
         m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
         m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
+
+        if (m_conflictConfirmOpen) {
+            m_display.drawRect(0, 0, dispW, dispH, Colors::MODAL_BACKDROP);
+            int modalW = m_display.s(680);
+            int modalH = m_display.s(310);
+            int modalX = (dispW - modalW) / 2;
+            int modalY = (dispH - modalH) / 2;
+            int padX = m_display.s(30);
+            int innerW = modalW - 2 * padX;
+
+            m_display.drawRoundedRect(modalX, modalY, modalW, modalH, m_display.s(12), Colors::MODAL_BG);
+            m_display.drawRoundedRectOutline(modalX, modalY, modalW, modalH, m_display.s(12), m_display.sMin1(1), Colors::DIVIDER);
+
+            Icons::drawWarningTriangle(m_display, modalX + padX + m_display.s(14), modalY + m_display.s(32), m_display.s(22), Colors::ERROR);
+            m_display.drawText(modalX + padX + m_display.s(36), modalY + m_display.s(20), "Conflito Divergente Detectado", m_display.s(22), Colors::TEXT_PRIMARY);
+            m_display.drawRect(modalX + padX, modalY + m_display.s(62), innerW, m_display.sMin1(1), Colors::DIVIDER);
+
+            std::string gameTitle = "Save selecionado";
+            if (selIdx >= 0 && selIdx < static_cast<int>(snapshot.size())) {
+                gameTitle = m_textures.getTitleName(snapshot[static_cast<size_t>(selIdx)].driveFile.titleId);
+            }
+            m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(82), gameTitle, m_display.s(18), innerW, Colors::WARNING);
+            m_display.drawTextTruncated(
+                modalX + padX,
+                modalY + m_display.s(118),
+                "Tanto o console quanto a nuvem foram alterados desde o último sync.",
+                m_display.s(15),
+                innerW,
+                Colors::TEXT_SECONDARY
+            );
+            m_display.drawTextTruncated(
+                modalX + padX,
+                modalY + m_display.s(144),
+                "Restaurar sobrescreverá o save local após criar um backup preventivo.",
+                m_display.s(15),
+                innerW,
+                Colors::TEXT_SECONDARY
+            );
+
+            int btnH = m_display.s(46);
+            int btnY = modalY + modalH - m_display.s(76);
+            int cancelW = m_display.s(180);
+            int confirmW = m_display.s(210);
+            int gap = m_display.s(16);
+
+            m_conflictConfirmBtn = Rect{modalX + modalW - padX - confirmW, btnY, confirmW, btnH};
+            m_conflictCancelBtn = Rect{m_conflictConfirmBtn.x - gap - cancelW, btnY, cancelW, btnH};
+
+            auto drawDlgBtn = [&](const Rect& r, std::string_view lbl, bool danger, bool focused) {
+                u32 bg = focused ? (danger ? Colors::ERROR : Colors::CARD_FOCUS) : Colors::CARD_IDLE;
+                m_display.drawRoundedRect(r.x, r.y, r.w, r.h, m_display.s(8), bg);
+                m_display.drawRoundedRectOutline(r.x, r.y, r.w, r.h, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
+                int th = m_display.s(16);
+                int tw = m_display.getFont().measureTextWidth(lbl, th);
+                m_display.drawText(r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2 - m_display.sMin1(1), lbl, th, Colors::TEXT_PRIMARY);
+            };
+            drawDlgBtn(m_conflictCancelBtn, "Cancelar (B)", false, m_conflictConfirmFocus == 0);
+            drawDlgBtn(m_conflictConfirmBtn, "Sobrescrever (A)", true, m_conflictConfirmFocus == 1);
+        }
+    }
+
+    void ScreenRestore::renderDynamic() {
+        size_t candCount = 0;
+        int selIdx = 0;
+        int scrollOff = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            candCount = m_candidates.size();
+            selIdx = m_selectedIndex;
+            scrollOff = m_scrollOffset;
+        }
+
+        if (m_conflictConfirmOpen) {
+            Rect target = (m_conflictConfirmFocus == 1) ? m_conflictConfirmBtn : m_conflictCancelBtn;
+            if (target.w > 0 && target.h > 0) {
+                m_display.drawFocusBorder(target.x, target.y, target.w, target.h, m_display.s(8));
+            }
+        } else if (candCount > 0) {
+            static constexpr int kMaxVisible = 5;
+            int dispW = static_cast<int>(m_display.getWidth());
+            int marginX = m_display.s(30);
+            bool hasScroll = (static_cast<int>(candCount) > kMaxVisible);
+            int startX = marginX;
+            int startY = m_display.s(82);
+            int cardW = hasScroll ? (dispW - m_display.s(124)) : (dispW - 2 * marginX);
+            int cardH = m_display.s(98);
+            int spacing = m_display.s(12);
+            int radius = m_display.s(10);
+
+            int endIndex = std::min(static_cast<int>(candCount), scrollOff + kMaxVisible);
+            if (selIdx >= scrollOff && selIdx < endIndex) {
+                int y = startY + (selIdx - scrollOff) * (cardH + spacing);
+                Rect targetFocusRect{startX, y, cardW, cardH};
+                Rect lerped = m_focusLerp.update(targetFocusRect);
+                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
+            }
+        }
         m_pressFlash.tick();
+    }
+
+    void ScreenRestore::render() {
+        renderStatic();
+        renderDynamic();
     }
 
 } // namespace UI

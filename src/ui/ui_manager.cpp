@@ -74,6 +74,7 @@ namespace UI {
         } else if (option == 2) {
             m_updateReturnScreen = Core::Screen::SETTINGS;
             m_updateModalFocus = 0;
+            m_updateNotesScroll = 0;
             m_updateFocusLerp.reset();
             auto cur = m_updater.getProgress();
             if (cur.state != Network::UpdateState::UPDATE_AVAILABLE && !m_updater.isBusy()) {
@@ -126,15 +127,34 @@ namespace UI {
         } else if (curScreen == Core::Screen::RESTORE_SELECT) {
             m_screenRestore.handleInput(kDown);
 #ifdef __SWITCH__
+            if (m_screenRestore.isConflictConfirmOpen()) {
+                if (kDown & HidNpadButton_B) {
+                    m_screenRestore.closeConflictConfirm();
+                } else if (kDown & HidNpadButton_A) {
+                    int focus = m_screenRestore.getConflictConfirmFocus();
+                    m_screenRestore.closeConflictConfirm();
+                    if (focus == 1 && !m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
+                        m_screenRestore.triggerPressFlash();
+                        auto cand = m_screenRestore.getSelectedCandidate();
+                        m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
+                    }
+                }
+                return;
+            }
+
             if (kDown & HidNpadButton_B) {
                 m_screenMain.refreshSummary();
                 m_screenMain.resetFocusAnimation();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             } else if (kDown & HidNpadButton_A) {
                 if (!m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
-                    m_screenRestore.triggerPressFlash();
                     auto cand = m_screenRestore.getSelectedCandidate();
-                    m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
+                    if (cand.conflictStatus == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
+                        m_screenRestore.openConflictConfirm();
+                    } else {
+                        m_screenRestore.triggerPressFlash();
+                        m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
+                    }
                 }
             } else if (kDown & HidNpadButton_Y) {
                 m_engine.startFullRestore();
@@ -196,10 +216,20 @@ namespace UI {
                 }
             } else if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
                 if (kDown & (HidNpadButton_Left | HidNpadButton_StickLLeft |
-                             HidNpadButton_Right | HidNpadButton_StickLRight |
-                             HidNpadButton_Up | HidNpadButton_StickLUp |
-                             HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                             HidNpadButton_Right | HidNpadButton_StickLRight)) {
                     m_updateModalFocus = (m_updateModalFocus == 0) ? 1 : 0;
+                } else if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+                    if (m_updateNotesScroll > 0) {
+                        --m_updateNotesScroll;
+                    } else if (m_updateNotesMaxScroll == 0) {
+                        m_updateModalFocus = (m_updateModalFocus == 0) ? 1 : 0;
+                    }
+                } else if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+                    if (m_updateNotesScroll < m_updateNotesMaxScroll) {
+                        ++m_updateNotesScroll;
+                    } else if (m_updateNotesMaxScroll == 0) {
+                        m_updateModalFocus = (m_updateModalFocus == 0) ? 1 : 0;
+                    }
                 } else if (kDown & HidNpadButton_A) {
                     m_updatePressFlash.trigger(m_updateModalFocus);
                     if (m_updateModalFocus == 0) {
@@ -364,7 +394,11 @@ namespace UI {
                     m_updater.requestCancel();
                 }
             } else if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
-                if (m_updatePrimaryBtn.contains(touch.x, touch.y)) {
+                if (m_updateNotesMaxScroll > 0 && m_updateNotesUpBtn.contains(touch.x, touch.y)) {
+                    if (m_updateNotesScroll > 0) --m_updateNotesScroll;
+                } else if (m_updateNotesMaxScroll > 0 && m_updateNotesDownBtn.contains(touch.x, touch.y)) {
+                    if (m_updateNotesScroll < m_updateNotesMaxScroll) ++m_updateNotesScroll;
+                } else if (m_updatePrimaryBtn.contains(touch.x, touch.y)) {
                     m_updateModalFocus = 0;
                     m_updatePressFlash.trigger(0);
                     m_updater.startDownloadAndApplyAsync();
@@ -413,6 +447,7 @@ namespace UI {
             curScreen == Core::Screen::MAIN) {
             m_updateReturnScreen = Core::Screen::MAIN;
             m_updateModalFocus = 0;
+            m_updateNotesScroll = 0;
             m_updateFocusLerp.reset();
             m_stateMachine.setScreen(Core::Screen::UPDATE_MODAL);
             return;
@@ -427,7 +462,7 @@ namespace UI {
         }
     }
 
-    void UIManager::renderSettingsScreen() {
+    void UIManager::renderSettingsStatic() {
         int dispW = static_cast<int>(m_display.getWidth());
         int dispH = static_cast<int>(m_display.getHeight());
         int marginX = m_display.s(30);
@@ -544,10 +579,7 @@ namespace UI {
             updateSub = std::string("Versão atual ") + Core::kAppVersionTag + " — verificar releases no GitHub";
         }
         drawSettingAction(2, actionStartY + 2 * (btnH + btnGap), updateBadgeCol, "Verificar Atualizações", updateSub, updateSubCol);
-
-        Rect lerped = m_settingsFocusLerp.update(focusTarget);
-        m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
-        m_settingsPressFlash.tick();
+        m_settingsFocusTarget = focusTarget;
 
         // Coluna Direita: Diagnóstico / Sistema com micro-ícones
         m_display.drawRoundedRect(rightX, topY, rightW, contentH, radius, Colors::PANEL_BG);
@@ -593,6 +625,14 @@ namespace UI {
         };
         m_settingsFooterHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
         m_display.renderFooterBar(kPrompts, m_settingsFooterHitCount, m_settingsFooterHits.data(), m_settingsFooterHits.size());
+    }
+
+    void UIManager::renderSettingsDynamic() {
+        if (m_settingsFocusTarget.w > 0 && m_settingsFocusTarget.h > 0) {
+            Rect lerped = m_settingsFocusLerp.update(m_settingsFocusTarget);
+            m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, m_display.s(10));
+        }
+        m_settingsPressFlash.tick();
     }
 
     void UIManager::renderOAuthModal() {
@@ -678,7 +718,7 @@ namespace UI {
         drawModalRightPrompt(nextX, "X", "Novo Código", Colors::TEXT_SECONDARY);
     }
 
-    void UIManager::renderOperationModal() {
+    void UIManager::renderOperationModalStatic() {
         m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), static_cast<int>(m_display.getHeight()), Colors::MODAL_BACKDROP);
 
         int modalW = m_display.s(740);
@@ -716,19 +756,6 @@ namespace UI {
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(92), m_engine.getCurrentGame(), m_display.s(20), innerW, Colors::CYAN_BASE);
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(128), m_engine.getStatusDetail(), m_display.s(16), innerW, Colors::TEXT_SECONDARY);
 
-            int barX = modalX + padX;
-            int barY = modalY + m_display.s(186);
-            int barW = innerW;
-            int barH = m_display.s(16);
-            float p = std::clamp(m_engine.getProgress(), 0.0f, 1.0f);
-            m_display.drawProgressBarWithShimmer(barX, barY, barW, barH, m_display.s(6), p, Colors::CYAN_BASE);
-
-            char pctBuf[16];
-            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(p * 100.0f));
-            int pctH = m_display.s(15);
-            int pctW = m_display.getFont().measureTextWidth(pctBuf, pctH);
-            m_display.drawText(barX + barW - pctW, barY + m_display.s(26), pctBuf, pctH, Colors::TEXT_SECONDARY);
-
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             drawModalFooterBtn("B", "Cancelar Operação", Colors::TEXT_PRIMARY);
         } else {
@@ -762,13 +789,20 @@ namespace UI {
             std::snprintf(sBuf, sizeof(sBuf), "Concluídos com sucesso: %d", summary.successCount);
             Icons::drawCheckCircle(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::SUCCESS_TEXT);
             m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, Colors::SUCCESS_TEXT);
-            statY += m_display.s(29);
+            statY += m_display.s(26);
+
+            if (summary.skippedCount > 0) {
+                std::snprintf(sBuf, sizeof(sBuf), "Inalterados (pulados): %d", summary.skippedCount);
+                Icons::drawShieldCheck(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::CYAN_BASE);
+                m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, Colors::CYAN_BRIGHT);
+                statY += m_display.s(26);
+            }
 
             std::snprintf(sBuf, sizeof(sBuf), "Falhas ou erros: %d", summary.failCount);
             u32 failCol = (summary.failCount == 0) ? Colors::TEXT_SECONDARY : Colors::ERROR;
             Icons::drawWarningTriangle(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, (summary.failCount == 0) ? Colors::TEXT_MUTED : Colors::ERROR);
             m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, failCol);
-            statY += m_display.s(29);
+            statY += m_display.s(26);
 
             if (!summary.logMessages.empty()) {
                 Icons::drawFolder(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::ACTION_CLOUD);
@@ -797,6 +831,30 @@ namespace UI {
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             drawModalFooterBtn("A", "Continuar", Colors::TEXT_PRIMARY);
         }
+    }
+
+    void UIManager::renderOperationModalDynamic() {
+        if (!m_engine.isRunning()) return;
+
+        int modalW = m_display.s(740);
+        int modalH = m_display.s(410);
+        int modalX = (static_cast<int>(m_display.getWidth()) - modalW) / 2;
+        int modalY = (static_cast<int>(m_display.getHeight()) - modalH) / 2;
+        int padX = m_display.s(32);
+        int innerW = modalW - 2 * padX;
+
+        int barX = modalX + padX;
+        int barY = modalY + m_display.s(186);
+        int barW = innerW;
+        int barH = m_display.s(16);
+        float p = std::clamp(m_engine.getProgress(), 0.0f, 1.0f);
+        m_display.drawProgressBarWithShimmer(barX, barY, barW, barH, m_display.s(6), p, Colors::CYAN_BASE);
+
+        char pctBuf[16];
+        std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(p * 100.0f));
+        int pctH = m_display.s(15);
+        int pctW = m_display.getFont().measureTextWidth(pctBuf, pctH);
+        m_display.drawText(barX + barW - pctW, barY + m_display.s(26), pctBuf, pctH, Colors::TEXT_SECONDARY);
     }
 
     void UIManager::renderHelpModal() {
@@ -867,7 +925,7 @@ namespace UI {
         m_display.drawText(startX + gw + gap, footerCenterY - promptH / 2 - m_display.sMin1(1), "Fechar", promptH, Colors::TEXT_PRIMARY);
     }
 
-    void UIManager::renderUpdateModal() {
+    void UIManager::renderUpdateModalStatic() {
         m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), static_cast<int>(m_display.getHeight()), Colors::MODAL_BACKDROP);
 
         int modalW = m_display.s(760);
@@ -908,8 +966,6 @@ namespace UI {
 
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(110), "Consultando GitHub Releases...", m_display.s(18), innerW, Colors::CYAN_BASE);
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(144), "Buscando última versão estável em Lacas0010/switch-gdrive-cloud-save", m_display.s(14), innerW, Colors::TEXT_SECONDARY);
-
-            m_display.drawProgressBarWithShimmer(modalX + padX, modalY + m_display.s(206), innerW, m_display.s(14), m_display.s(6), 0.35f, Colors::CYAN_BASE);
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             drawRightPrompt(modalX + modalW - padX, "B", "Cancelar", Colors::TEXT_PRIMARY);
@@ -967,35 +1023,85 @@ namespace UI {
             m_display.drawRoundedRect(modalX + padX, notesY, innerW, notesH, m_display.s(8), Colors::PANEL_BG);
             m_display.drawRoundedRectOutline(modalX + padX, notesY, innerW, notesH, m_display.s(8), m_display.sMin1(1), Colors::DIVIDER);
 
+            m_updateNotesUpBtn = Rect{};
+            m_updateNotesDownBtn = Rect{};
+
+            int notesFontH = m_display.s(14);
+            int scrollRailW = m_display.s(36);
+            int wrapAvailW = innerW - m_display.s(32) - scrollRailW;
             std::string_view notes = upd.release.releaseNotes;
+
             if (notes.empty()) {
+                m_updateNotesMaxScroll = 0;
+                m_updateNotesScroll = 0;
                 m_display.drawTextTruncated(
                     modalX + padX + m_display.s(16),
                     notesY + m_display.s(20),
                     "Nova versão oficial disponível no GitHub Releases (" + upd.release.assetName + ").",
-                    m_display.s(14),
+                    notesFontH,
                     innerW - m_display.s(32),
                     Colors::TEXT_SECONDARY
                 );
             } else {
+                if (notes != m_updateNotesCachedSource || wrapAvailW != m_updateNotesCachedWidth) {
+                    m_updateNotesCachedSource.assign(notes);
+                    m_updateNotesCachedWidth = wrapAvailW;
+                    m_updateNotesLines = m_display.getFont().wrapText(notes, notesFontH, wrapAvailW);
+                    m_updateNotesScroll = 0;
+                }
+
+                static constexpr int kMaxVisibleNotesLines = 5;
+                int totalLines = static_cast<int>(m_updateNotesLines.size());
+                m_updateNotesMaxScroll = std::max(0, totalLines - kMaxVisibleNotesLines);
+                m_updateNotesScroll = std::clamp(m_updateNotesScroll, 0, m_updateNotesMaxScroll);
+
                 int lineY = notesY + m_display.s(18);
-                size_t lineStart = 0;
-                for (int lineIdx = 0; lineIdx < 5 && lineStart < notes.size(); ++lineIdx) {
-                    size_t nl = notes.find('\n', lineStart);
-                    std::string_view lineSv = (nl == std::string_view::npos)
-                        ? notes.substr(lineStart)
-                        : notes.substr(lineStart, nl - lineStart);
-                    m_display.drawTextTruncated(
-                        modalX + padX + m_display.s(16),
-                        lineY,
-                        lineSv,
+                int lineStep = m_display.s(26);
+                int endIdx = std::min(totalLines, m_updateNotesScroll + kMaxVisibleNotesLines);
+                for (int idx = m_updateNotesScroll; idx < endIdx; ++idx) {
+                    const std::string& lineText = m_updateNotesLines[static_cast<size_t>(idx)];
+                    bool showMoreEllipsis = (idx + 1 == endIdx) && (endIdx < totalLines);
+                    if (showMoreEllipsis && !lineText.empty()) {
+                        std::string withMore = lineText + " ...";
+                        m_display.drawTextTruncated(
+                            modalX + padX + m_display.s(16),
+                            lineY,
+                            withMore,
+                            notesFontH,
+                            wrapAvailW,
+                            Colors::TEXT_SECONDARY
+                        );
+                    } else if (!lineText.empty()) {
+                        m_display.drawText(
+                            modalX + padX + m_display.s(16),
+                            lineY,
+                            lineText,
+                            notesFontH,
+                            Colors::TEXT_SECONDARY
+                        );
+                    }
+                    lineY += lineStep;
+                }
+
+                if (m_updateNotesMaxScroll > 0) {
+                    int railX = modalX + padX + innerW - scrollRailW;
+                    int btnSz = m_display.s(26);
+                    m_updateNotesUpBtn = Rect{railX, notesY + m_display.s(10), btnSz, btnSz};
+                    m_updateNotesDownBtn = Rect{railX, notesY + notesH - m_display.s(10) - btnSz, btnSz, btnSz};
+                    Icons::drawChevronUp(
+                        m_display,
+                        m_updateNotesUpBtn.x + btnSz / 2,
+                        m_updateNotesUpBtn.y + btnSz / 2,
                         m_display.s(14),
-                        innerW - m_display.s(32),
-                        Colors::TEXT_SECONDARY
+                        (m_updateNotesScroll > 0) ? Colors::CYAN_BASE : Colors::TEXT_MUTED
                     );
-                    lineY += m_display.s(26);
-                    if (nl == std::string_view::npos) break;
-                    lineStart = nl + 1;
+                    Icons::drawChevronDown(
+                        m_display,
+                        m_updateNotesDownBtn.x + btnSz / 2,
+                        m_updateNotesDownBtn.y + btnSz / 2,
+                        m_display.s(14),
+                        (m_updateNotesScroll < m_updateNotesMaxScroll) ? Colors::CYAN_BASE : Colors::TEXT_MUTED
+                    );
                 }
             }
 
@@ -1040,11 +1146,6 @@ namespace UI {
             drawModalActionBtn(m_updateSecondaryBtn, 1, "Agora Não", false, m_updateModalFocus == 1);
             drawModalActionBtn(m_updatePrimaryBtn, 0, "Atualizar Agora", true, m_updateModalFocus == 0);
 
-            Rect focusTarget = (m_updateModalFocus == 0) ? m_updatePrimaryBtn : m_updateSecondaryBtn;
-            Rect lerped = m_updateFocusLerp.update(focusTarget);
-            m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, m_display.s(8));
-            m_updatePressFlash.tick();
-
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             int nextX = drawRightPrompt(modalX + modalW - padX, "A", "Atualizar Agora", Colors::TEXT_PRIMARY);
             drawRightPrompt(nextX, "B", "Agora Não", Colors::TEXT_SECONDARY);
@@ -1055,37 +1156,7 @@ namespace UI {
             m_display.drawText(modalX + padX + m_display.s(34), modalY + m_display.s(20), "Atualizando Aplicativo", m_display.s(22), Colors::TEXT_PRIMARY);
             m_display.drawRect(modalX + padX, modalY + m_display.s(64), innerW, m_display.sMin1(1), Colors::DIVIDER);
 
-            std::string stageText;
-            float frac = 0.0f;
-            if (upd.state == Network::UpdateState::DOWNLOADING) {
-                std::string dlStr = Network::Updater::formatByteSize(upd.bytesDownloaded);
-                if (upd.totalBytes > 0) {
-                    std::string totStr = Network::Updater::formatByteSize(upd.totalBytes);
-                    stageText = "Baixando " + upd.release.tagName + " (" + dlStr + " / " + totStr + ")...";
-                    frac = std::clamp(static_cast<float>(upd.bytesDownloaded) / static_cast<float>(upd.totalBytes), 0.0f, 1.0f);
-                } else {
-                    stageText = "Baixando " + upd.release.tagName + " (" + dlStr + ")...";
-                }
-            } else if (upd.state == Network::UpdateState::VALIDATING) {
-                stageText = "Validando pacote NRO...";
-                frac = 1.0f;
-            } else {
-                stageText = "Aplicando atualização e reiniciando...";
-                frac = 1.0f;
-            }
-
-            m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(110), stageText, m_display.s(18), innerW, Colors::CYAN_BASE);
             m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(144), m_updater.getTargetNroPath(), m_display.s(14), innerW, Colors::TEXT_MUTED);
-
-            int barX = modalX + padX;
-            int barY = modalY + m_display.s(204);
-            m_display.drawProgressBarWithShimmer(barX, barY, innerW, m_display.s(16), m_display.s(6), frac, Colors::CYAN_BASE);
-
-            char pctBuf[16];
-            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(frac * 100.0f));
-            int pctH = m_display.s(15);
-            int pctW = m_display.getFont().measureTextWidth(pctBuf, pctH);
-            m_display.drawText(barX + innerW - pctW, barY + m_display.s(26), pctBuf, pctH, Colors::TEXT_SECONDARY);
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             if (upd.state == Network::UpdateState::DOWNLOADING) {
@@ -1138,29 +1209,174 @@ namespace UI {
         }
     }
 
-    void UIManager::render() {
-        m_display.startFrame();
+    void UIManager::renderUpdateModalDynamic() {
+        int modalW = m_display.s(760);
+        int modalH = m_display.s(440);
+        int modalX = (static_cast<int>(m_display.getWidth()) - modalW) / 2;
+        int modalY = (static_cast<int>(m_display.getHeight()) - modalH) / 2;
+        int padX = m_display.s(32);
+        int innerW = modalW - 2 * padX;
 
-        Core::Screen curScreen = m_stateMachine.getScreen();
+        auto upd = m_updater.getProgress();
+        if (upd.state == Network::UpdateState::CHECKING) {
+            m_display.drawProgressBarWithShimmer(modalX + padX, modalY + m_display.s(206), innerW, m_display.s(14), m_display.s(6), 0.35f, Colors::CYAN_BASE);
+        } else if (upd.state == Network::UpdateState::UPDATE_AVAILABLE) {
+            Rect focusTarget = (m_updateModalFocus == 0) ? m_updatePrimaryBtn : m_updateSecondaryBtn;
+            Rect lerped = m_updateFocusLerp.update(focusTarget);
+            m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, m_display.s(8));
+            m_updatePressFlash.tick();
+        } else if (upd.state == Network::UpdateState::DOWNLOADING ||
+                   upd.state == Network::UpdateState::VALIDATING ||
+                   upd.state == Network::UpdateState::APPLYING) {
+            std::string stageText;
+            float frac = 0.0f;
+            if (upd.state == Network::UpdateState::DOWNLOADING) {
+                std::string dlStr = Network::Updater::formatByteSize(upd.bytesDownloaded);
+                if (upd.totalBytes > 0) {
+                    std::string totStr = Network::Updater::formatByteSize(upd.totalBytes);
+                    stageText = "Baixando " + upd.release.tagName + " (" + dlStr + " / " + totStr + ")...";
+                    frac = std::clamp(static_cast<float>(upd.bytesDownloaded) / static_cast<float>(upd.totalBytes), 0.0f, 1.0f);
+                } else {
+                    stageText = "Baixando " + upd.release.tagName + " (" + dlStr + ")...";
+                }
+            } else if (upd.state == Network::UpdateState::VALIDATING) {
+                stageText = "Validando pacote NRO...";
+                frac = 1.0f;
+            } else {
+                stageText = "Aplicando atualização e reiniciando...";
+                frac = 1.0f;
+            }
+
+            m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(110), stageText, m_display.s(18), innerW, Colors::CYAN_BASE);
+
+            int barX = modalX + padX;
+            int barY = modalY + m_display.s(204);
+            m_display.drawProgressBarWithShimmer(barX, barY, innerW, m_display.s(16), m_display.s(6), frac, Colors::CYAN_BASE);
+
+            char pctBuf[16];
+            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(frac * 100.0f));
+            int pctH = m_display.s(15);
+            int pctW = m_display.getFont().measureTextWidth(pctBuf, pctH);
+            m_display.drawText(barX + innerW - pctW, barY + m_display.s(26), pctBuf, pctH, Colors::TEXT_SECONDARY);
+        }
+    }
+
+    uint64_t UIManager::computeCompositeStaticKey(Core::Screen curScreen) const {
+        uint64_t h = 14695981039346656037ULL;
+        h = fnv1aMix(h, static_cast<uint64_t>(curScreen));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_display.getWidth()));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_display.getHeight()));
+        h = fnv1aMix(h, m_display.isDocked() ? 1ULL : 0ULL);
+
         if (curScreen == Core::Screen::GAME_SELECT) {
-            m_screenSelect.render();
+            h = fnv1aMix(h, m_screenSelect.getStaticStateKey());
         } else if (curScreen == Core::Screen::RESTORE_SELECT) {
-            m_screenRestore.render();
+            h = fnv1aMix(h, m_screenRestore.getStaticStateKey());
         } else if (curScreen == Core::Screen::SETTINGS) {
-            renderSettingsScreen();
+            h = fnv1aMix(h, static_cast<uint64_t>(m_settingsOption));
+            h = fnv1aMix(h, static_cast<uint64_t>(m_settingsPressFlash.framesLeft));
+            h = fnv1aMix(h, static_cast<uint64_t>(m_settingsPressFlash.targetId));
+            h = fnv1aMix(h, m_client.isConfigured() ? 1ULL : 0ULL);
+            h = fnv1aMixStr(h, m_client.getFolderName());
+            h = fnv1aMixStr(h, m_client.getClientId());
+            h = fnv1aMix(h, Utils::TimeUtil::isTimestampSane(Utils::TimeUtil::getNowUtc()) ? 1ULL : 0ULL);
+            auto upd = m_updater.getProgress();
+            h = fnv1aMix(h, static_cast<uint64_t>(upd.state));
+            h = fnv1aMixStr(h, upd.release.tagName);
         } else {
-            m_screenMain.render();
+            h = fnv1aMix(h, m_screenMain.getStaticStateKey());
+        }
+
+        if (curScreen == Core::Screen::OAUTH_MODAL) {
+            h = fnv1aMix(h, static_cast<uint64_t>(m_oauth.getState()));
+            h = fnv1aMixStr(h, m_oauth.getErrorMessage());
+            h = fnv1aMixStr(h, m_oauth.getVerificationUrl());
+            h = fnv1aMixStr(h, m_oauth.getUserCode());
+        } else if (curScreen == Core::Screen::OPERATION_PROGRESS) {
+            bool running = m_engine.isRunning();
+            h = fnv1aMix(h, running ? 1ULL : 0ULL);
+            if (running) {
+                h = fnv1aMixStr(h, m_engine.getCurrentGame());
+                h = fnv1aMixStr(h, m_engine.getStatusDetail());
+            } else {
+                auto summary = m_engine.getSummary();
+                h = fnv1aMix(h, summary.success ? 1ULL : 0ULL);
+                h = fnv1aMix(h, static_cast<uint64_t>(summary.successCount));
+                h = fnv1aMix(h, static_cast<uint64_t>(summary.skippedCount));
+                h = fnv1aMix(h, static_cast<uint64_t>(summary.failCount));
+                if (!summary.logMessages.empty()) {
+                    h = fnv1aMixStr(h, summary.logMessages.back());
+                }
+            }
+        } else if (curScreen == Core::Screen::UPDATE_MODAL) {
+            auto upd = m_updater.getProgress();
+            h = fnv1aMix(h, static_cast<uint64_t>(upd.state));
+            h = fnv1aMixStr(h, upd.release.tagName);
+            h = fnv1aMixStr(h, upd.release.assetName);
+            h = fnv1aMix(h, static_cast<uint64_t>(upd.release.assetSize));
+            h = fnv1aMixStr(h, upd.release.releaseNotes);
+            h = fnv1aMixStr(h, m_updater.getTargetNroPath());
+            h = fnv1aMixStr(h, upd.statusDetail);
+            h = fnv1aMixStr(h, upd.errorMessage);
+            h = fnv1aMix(h, static_cast<uint64_t>(m_updateModalFocus));
+            h = fnv1aMix(h, static_cast<uint64_t>(m_updateNotesScroll));
+            h = fnv1aMix(h, static_cast<uint64_t>(m_updatePressFlash.framesLeft));
+            h = fnv1aMix(h, static_cast<uint64_t>(m_updatePressFlash.targetId));
+        } else if (curScreen == Core::Screen::HELP_MODAL) {
+            h = fnv1aMix(h, 0x48454C50ULL);
+        }
+
+        return h;
+    }
+
+    void UIManager::renderStaticContent(Core::Screen curScreen) {
+        if (curScreen == Core::Screen::GAME_SELECT) {
+            m_screenSelect.renderStatic();
+        } else if (curScreen == Core::Screen::RESTORE_SELECT) {
+            m_screenRestore.renderStatic();
+        } else if (curScreen == Core::Screen::SETTINGS) {
+            renderSettingsStatic();
+        } else {
+            m_screenMain.renderStatic();
         }
 
         if (curScreen == Core::Screen::OAUTH_MODAL) {
             renderOAuthModal();
         } else if (curScreen == Core::Screen::OPERATION_PROGRESS) {
-            renderOperationModal();
+            renderOperationModalStatic();
         } else if (curScreen == Core::Screen::HELP_MODAL) {
             renderHelpModal();
         } else if (curScreen == Core::Screen::UPDATE_MODAL) {
-            renderUpdateModal();
+            renderUpdateModalStatic();
         }
+    }
+
+    void UIManager::renderDynamicContent(Core::Screen curScreen) {
+        if (curScreen == Core::Screen::MAIN) {
+            m_screenMain.renderDynamic();
+        } else if (curScreen == Core::Screen::GAME_SELECT) {
+            m_screenSelect.renderDynamic();
+        } else if (curScreen == Core::Screen::RESTORE_SELECT) {
+            m_screenRestore.renderDynamic();
+        } else if (curScreen == Core::Screen::SETTINGS) {
+            renderSettingsDynamic();
+        } else if (curScreen == Core::Screen::OPERATION_PROGRESS) {
+            renderOperationModalDynamic();
+        } else if (curScreen == Core::Screen::UPDATE_MODAL) {
+            renderUpdateModalDynamic();
+        }
+    }
+
+    void UIManager::render() {
+        m_display.startFrame();
+
+        Core::Screen curScreen = m_stateMachine.getScreen();
+        uint64_t staticKey = computeCompositeStaticKey(curScreen);
+        if (m_display.beginStaticLayer(staticKey)) {
+            renderStaticContent(curScreen);
+            m_display.endStaticLayer(staticKey);
+        }
+        renderDynamicContent(curScreen);
 
         m_display.endFrame();
     }

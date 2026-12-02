@@ -6,5 +6,6 @@
   "folder_id": "",
   "folder_name": "Switch Saves",
   "sync_mode": "all",
+  "max_snapshots": 5,
   "tracked_titles": []
 }

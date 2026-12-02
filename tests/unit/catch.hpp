@@ -5,11 +5,16 @@
 #include <sstream>
 #include <functional>
 #include <chrono>
-#include <exception>
 #include <cmath>
+#include <csetjmp>
+#ifdef __cpp_exceptions
+#include <exception>
+#endif
 
 namespace Catch {
+#ifdef __cpp_exceptions
     struct TestFailureException : public std::exception {};
+#endif
 
     struct TestCaseInfo {
         std::string name;
@@ -28,11 +33,40 @@ namespace Catch {
             tests.push_back({name, tag, func});
         }
 
+        bool runSingleTestNoExcept(const std::function<void()>& fn) {
+#ifdef __cpp_exceptions
+            try {
+                fn();
+                return false;
+            } catch (const TestFailureException&) {
+                return true;
+            } catch (const std::exception& e) {
+                std::cout << "  [EXCEPTION] Unexpected std::exception: " << e.what() << "\n";
+                assertionFailures++;
+                return true;
+            } catch (...) {
+                std::cout << "  [EXCEPTION] Unknown non-standard exception thrown.\n";
+                assertionFailures++;
+                return true;
+            }
+#else
+            if (setjmp(abortJmp) == 0) {
+                hasActiveJmp = true;
+                fn();
+                hasActiveJmp = false;
+                return testFailed;
+            }
+            hasActiveJmp = false;
+            return true;
+#endif
+        }
+
         int runAll() {
             int passedTests = 0;
             int failedTests = 0;
             int totalAssertions = 0;
-            int failedAssertions = 0;
+            assertionPasses = 0;
+            assertionFailures = 0;
 
             std::cout << "===============================================================================\n";
             std::cout << "Running Catch2 Test Suite (Unit Tests)\n";
@@ -45,18 +79,8 @@ namespace Catch {
                 std::cout << "[ RUN      ] " << test.name << " " << test.tag << "\n";
                 auto start = std::chrono::high_resolution_clock::now();
 
-                try {
-                    test.func();
-                } catch (const TestFailureException&) {
+                if (runSingleTestNoExcept(test.func)) {
                     testFailed = true;
-                } catch (const std::exception& e) {
-                    std::cout << "  [EXCEPTION] Unexpected std::exception: " << e.what() << "\n";
-                    testFailed = true;
-                    assertionFailures++;
-                } catch (...) {
-                    std::cout << "  [EXCEPTION] Unknown non-standard exception thrown.\n";
-                    testFailed = true;
-                    assertionFailures++;
                 }
 
                 auto end = std::chrono::high_resolution_clock::now();
@@ -89,6 +113,10 @@ namespace Catch {
         bool testFailed = false;
         int assertionPasses = 0;
         int assertionFailures = 0;
+#ifndef __cpp_exceptions
+        std::jmp_buf abortJmp{};
+        bool hasActiveJmp = false;
+#endif
 
     private:
         std::vector<TestCaseInfo> tests;
@@ -112,20 +140,26 @@ namespace Catch {
                 std::cout << "    in section: \"" << Registry::instance().currentSection << "\"\n";
             }
             if (fatal) {
+#ifdef __cpp_exceptions
                 throw TestFailureException();
+#else
+                if (Registry::instance().hasActiveJmp) {
+                    std::longjmp(Registry::instance().abortJmp, 1);
+                }
+#endif
             }
         }
     }
 
     struct SectionGuard {
         std::string name;
-        SectionGuard(const std::string& n) : name(n) {
+        explicit SectionGuard(const std::string& n) : name(n) {
             Registry::instance().currentSection = n;
         }
         ~SectionGuard() {
             Registry::instance().currentSection = "";
         }
-        operator bool() const { return true; }
+        explicit operator bool() const { return true; }
     };
 }
 
@@ -154,6 +188,8 @@ namespace Catch {
 
 #ifdef CATCH_CONFIG_MAIN
 int main(int argc, char* argv[]) {
+    (void)argc;
+    (void)argv;
     return Catch::Registry::instance().runAll();
 }
 #endif

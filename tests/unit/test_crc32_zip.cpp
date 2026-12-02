@@ -1,5 +1,5 @@
 #include "catch.hpp"
-#include "../../source/ZipHelper.hpp"
+#include "storage/zip_util.hpp"
 #include <cstdio>
 #include <vector>
 #include <string>
@@ -52,7 +52,7 @@ TEST_CASE("Zip and CRC32 Engine - Integrity & Streaming Compression", "[zip_crc3
         remove(outZip.c_str());
 
         // zipDirectory deve retornar false ao tentar empacotar diretorio sem arquivos
-        bool zipResult = ZipHelper::zipDirectory(emptyDir, outZip);
+        bool zipResult = Storage::ZipUtil::zipDirectory(emptyDir, outZip);
         REQUIRE_FALSE(zipResult);
 
         // O arquivo zip nao deve existir ou ser gerado vazio
@@ -77,18 +77,18 @@ TEST_CASE("Zip and CRC32 Engine - Integrity & Streaming Compression", "[zip_crc3
         fclose(fp);
 
         // Calcula CRC32 de referencia diretamente com zlib
-        uLong refCrc = crc32(0L, data.data(), data.size());
+        uLong refCrc = crc32(0L, data.data(), static_cast<uInt>(data.size()));
 
-        // Testa calculo via ZipHelper::calculateFileCrc32
+        // Testa calculo via Storage::ZipUtil::calculateFileCrc32
         u32 calculatedCrc = 0;
-        bool crcOk = ZipHelper::calculateFileCrc32(multiChunkFile, calculatedCrc);
+        bool crcOk = Storage::ZipUtil::calculateFileCrc32(multiChunkFile, calculatedCrc);
         REQUIRE(crcOk);
         REQUIRE(calculatedCrc == static_cast<u32>(refCrc));
 
         // Empacota em ZIP
         std::string outZip = testWorkDir + "/test_output.zip";
         remove(outZip.c_str());
-        bool zipOk = ZipHelper::zipDirectory(payloadDir, outZip);
+        bool zipOk = Storage::ZipUtil::zipDirectory(payloadDir, outZip);
         REQUIRE(zipOk);
 
         // Valida cabeçalhos binários do ZIP
@@ -107,7 +107,7 @@ TEST_CASE("Zip and CRC32 Engine - Integrity & Streaming Compression", "[zip_crc3
         // Testa extracao e comparacao byte-a-byte
         std::string extractDir = testWorkDir + "/extracted";
         MKDIR(extractDir.c_str());
-        bool unzipOk = ZipHelper::unzipToDirectory(outZip, extractDir);
+        bool unzipOk = Storage::ZipUtil::unzipToDirectory(outZip, extractDir);
         REQUIRE(unzipOk);
 
         std::string extractedFile = extractDir + "/data_chunked.bin";
@@ -124,11 +124,17 @@ TEST_CASE("Zip and CRC32 Engine - Integrity & Streaming Compression", "[zip_crc3
     SECTION("Corrupted ZIP File Handling") {
         // Testa tentativa de descompactar o fixture com payload corrompido propositalmente
         std::string corruptedZipPath = "tests/fixtures/corrupted_save.zip";
+        FILE* chk = fopen(corruptedZipPath.c_str(), "rb");
+        if (!chk) {
+            corruptedZipPath = "../fixtures/corrupted_save.zip";
+        } else {
+            fclose(chk);
+        }
         std::string targetExtract = testWorkDir + "/corrupt_extract";
         MKDIR(targetExtract.c_str());
 
         // unzipToDirectory deve falhar ao encontrar assinatura invalida ou stream corrompido
-        bool unzipRes = ZipHelper::unzipToDirectory(corruptedZipPath, targetExtract);
+        bool unzipRes = Storage::ZipUtil::unzipToDirectory(corruptedZipPath, targetExtract);
         REQUIRE_FALSE(unzipRes);
     }
 }

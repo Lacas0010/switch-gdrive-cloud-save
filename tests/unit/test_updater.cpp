@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "network/updater.hpp"
+#include "ui/font_renderer.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -253,5 +254,93 @@ TEST_CASE("Updater - Substituicao Atomica, Rollback e Limpeza", "[updater][atomi
         REQUIRE(readBytesAsString(tmp).empty());
         REQUIRE(readBytesAsString(bak).empty());
         std::remove(target.c_str());
+    }
+}
+
+TEST_CASE("Updater - Sanitizacao de Markdown em Release Notes", "[updater][markdown]") {
+    SECTION("String vazia ou apenas espacos retorna vazio") {
+        REQUIRE(Network::Updater::formatReleaseNotes("").empty());
+        REQUIRE(Network::Updater::formatReleaseNotes("   \r\n\t \n  ").empty());
+    }
+
+    SECTION("Remove headings, bold, code, links, horizontal rules e normaliza bullets") {
+        std::string md =
+            "## [0.2.2] - 2026-12-01\r\n"
+            "\r\n"
+            "### Added\r\n"
+            "- **Auto-Updater Nativo (`Network::Updater`):** Confira em [Release](https://example.com/rel).\r\n"
+            "* Suporte a *ênfase em português* e _detalhes técnicos_ sem corromper `my_snake_case_id`.\r\n"
+            "\r\n"
+            "---\r\n"
+            "\r\n"
+            "### Changed\r\n"
+            "+ Correção de __rollback transacional__ e acentuação: é, ã, ç, ô.";
+
+        std::string clean = Network::Updater::formatReleaseNotes(md);
+        REQUIRE(clean.find("###") == std::string::npos);
+        REQUIRE(clean.find("## ") == std::string::npos);
+        REQUIRE(clean.find("**") == std::string::npos);
+        REQUIRE(clean.find("__") == std::string::npos);
+        REQUIRE(clean.find('`') == std::string::npos);
+        REQUIRE(clean.find("https://example.com/rel") == std::string::npos);
+        REQUIRE(clean.find("---") == std::string::npos);
+
+        REQUIRE(clean.find("[0.2.2] - 2026-12-01") != std::string::npos);
+        REQUIRE(clean.find("Added") != std::string::npos);
+        REQUIRE(clean.find("\xE2\x80\xA2 Auto-Updater Nativo (Network::Updater): Confira em Release.") != std::string::npos);
+        REQUIRE(clean.find("my_snake_case_id") != std::string::npos);
+        REQUIRE(clean.find("ê") != std::string::npos);
+        REQUIRE(clean.find("ação") != std::string::npos || clean.find("Correção") != std::string::npos);
+        REQUIRE(clean.find("\n\n\n") == std::string::npos);
+    }
+}
+
+TEST_CASE("FontRenderer - Word-Wrap Medido em Pixels e Quebra UTF-8", "[ui][wrap]") {
+    auto monoMeasure = [](std::string_view sv) -> int {
+        // Conta codepoints UTF-8 * 10 px por caractere
+        int count = 0;
+        const char* p = sv.data();
+        const char* end = p + sv.size();
+        while (p < end) {
+            UI::FontRenderer::decodeUtf8(p, end);
+            ++count;
+        }
+        return count * 10;
+    };
+
+    SECTION("Quebra palavras respeitando largura maxima e preserva linhas vazias") {
+        std::string text = "Atualização rápida\n\nCorreções de estabilidade para Nintendo Switch.";
+        auto lines = UI::FontRenderer::wrapText(text, 160, monoMeasure);
+        // "Atualização" (110) + " " + "rápida" (60) = 180 > 160 -> quebra antes de "rápida"
+        REQUIRE(lines.size() >= 5);
+        REQUIRE(lines[0] == "Atualização");
+        REQUIRE(lines[1] == "rápida");
+        REQUIRE(lines[2].empty());
+        for (const auto& l : lines) {
+            REQUIRE(monoMeasure(l) <= 160);
+        }
+    }
+
+    SECTION("Quebra tokens/URLs sem espaco por codepoint UTF-8 sem cortar bytes") {
+        std::string longToken = "https://github.com/Lacas0010/switch-gdrive-cloud-save/releases";
+        auto lines = UI::FontRenderer::wrapText(longToken, 120, monoMeasure);
+        REQUIRE(lines.size() == 6);
+        std::string rejoined;
+        for (const auto& l : lines) {
+            REQUIRE(monoMeasure(l) <= 120);
+            rejoined += l;
+        }
+        REQUIRE(rejoined == longToken);
+
+        // Token multi-byte UTF-8 sem espaços
+        std::string utf8Token = "ação_coração_sincronização";
+        auto uLines = UI::FontRenderer::wrapText(utf8Token, 80, monoMeasure);
+        REQUIRE(uLines.size() >= 3);
+        std::string rejoinedUtf8;
+        for (const auto& l : uLines) {
+            REQUIRE(monoMeasure(l) <= 80);
+            rejoinedUtf8 += l;
+        }
+        REQUIRE(rejoinedUtf8 == utf8Token);
     }
 }

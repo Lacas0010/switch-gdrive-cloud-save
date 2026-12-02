@@ -1,5 +1,7 @@
 #include "save_manager.hpp"
+#include "space_guard.hpp"
 #include "zip_util.hpp"
+#include "../core/safety_guards.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
 #include <cstdio>
@@ -235,6 +237,7 @@ namespace Storage {
         std::string_view localZipPath,
         const std::atomic<bool>* cancelToken
     ) {
+        Core::AutoSleepGuard sleepGuard;
         TransactionalRestoreResult res;
         u64 baseTitleId = ((titleId & 0x800ULL) != 0) ? (titleId & ~0x800ULL) : titleId;
 
@@ -277,6 +280,16 @@ namespace Storage {
             }
             res.success = false;
             res.errorMessage = errBuf;
+            Utils::Logger::logRestore(baseTitleId, res.errorMessage);
+            return res;
+        }
+
+        // 3.5 Preflight de espaço em sdmc:/ e save:/ ANTES de tocar em save:/
+        HorizonSpaceProvider spaceProvider;
+        std::string spaceErr;
+        if (!preflightRestoreSpaceCheck(localZipPath, "save:/", spaceProvider, spaceErr)) {
+            res.success = false;
+            res.errorMessage = spaceErr;
             Utils::Logger::logRestore(baseTitleId, res.errorMessage);
             return res;
         }
@@ -341,10 +354,83 @@ namespace Storage {
         Utils::Logger::logRestore(baseTitleId, "Restauracao concluida com sucesso. Arquivos gravados: " + std::to_string(restoredFiles.size()));
         return res;
 #else
+        (void)uid;
+        (void)cancelToken;
         res.success = true;
         res.restoredFilesCount = 1;
         return res;
 #endif
+    }
+
+    TransactionalRestoreResult SaveManager::restoreSaveToDirectory(
+        u64 titleId,
+        std::string_view localZipPath,
+        std::string_view targetSaveDir,
+        std::string_view backupDir,
+        const ISpaceProvider* spaceProvider,
+        const std::atomic<bool>* cancelToken
+    ) {
+        Core::AutoSleepGuard sleepGuard;
+        TransactionalRestoreResult res;
+        u64 baseTitleId = ((titleId & 0x800ULL) != 0) ? (titleId & ~0x800ULL) : titleId;
+
+        struct stat st{};
+        std::string zipStr(localZipPath);
+        if (stat(zipStr.c_str(), &st) != 0 || st.st_size == 0) {
+            res.errorMessage = "Arquivo zip de restauracao vazio ou inexistente.";
+            return res;
+        }
+
+        u32 checkCrc = 0;
+        if (!ZipUtil::calculateFileCrc32(localZipPath, checkCrc)) {
+            res.errorMessage = "Arquivo zip corrompido (falha de checksum CRC32).";
+            return res;
+        }
+
+        HorizonSpaceProvider defaultProvider;
+        const ISpaceProvider& providerRef = spaceProvider ? *spaceProvider : defaultProvider;
+        std::string spaceErr;
+        if (!preflightRestoreSpaceCheck(localZipPath, targetSaveDir, providerRef, spaceErr)) {
+            res.errorMessage = spaceErr;
+            return res;
+        }
+
+        std::string bDir(backupDir);
+        if (!bDir.empty()) {
+            MKDIR_M(bDir.c_str());
+        }
+        std::time_t now = Utils::TimeUtil::getNowUtc();
+        char bakPath[512];
+        std::snprintf(bakPath, sizeof(bakPath), "%s/%016llX_before_restore_%lld.zip",
+                      bDir.c_str(), static_cast<unsigned long long>(baseTitleId), static_cast<long long>(now));
+        res.backupPath = bakPath;
+
+        std::vector<std::string> existingFiles;
+        ZipUtil::listFilesRecursive(targetSaveDir, "", existingFiles);
+        bool hadExistingData = !existingFiles.empty();
+        if (hadExistingData && !ZipUtil::zipDirectory(targetSaveDir, bakPath, cancelToken)) {
+            res.errorMessage = "Falha ao criar backup preventivo.";
+            return res;
+        }
+
+        ZipUtil::cleanDirectory(targetSaveDir);
+        bool unzipOk = ZipUtil::unzipToDirectory(localZipPath, targetSaveDir, cancelToken);
+        std::vector<std::string> restoredFiles;
+        if (unzipOk) {
+            ZipUtil::listFilesRecursive(targetSaveDir, "", restoredFiles);
+        }
+        if (!unzipOk || restoredFiles.empty()) {
+            if (hadExistingData) {
+                ZipUtil::cleanDirectory(targetSaveDir);
+                ZipUtil::unzipToDirectory(bakPath, targetSaveDir);
+            }
+            res.errorMessage = "Falha na extração do ZIP. Rollback preventivo executado.";
+            return res;
+        }
+
+        res.success = true;
+        res.restoredFilesCount = restoredFiles.size();
+        return res;
     }
 
 } // namespace Storage

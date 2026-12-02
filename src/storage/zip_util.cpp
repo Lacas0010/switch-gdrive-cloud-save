@@ -164,6 +164,71 @@ bool ZipUtil::calculateFileCrc32(std::string_view filePath, u32& outCrc) {
     return true;
 }
 
+bool ZipUtil::inspectZipUncompressedSize(
+    std::string_view zipPath,
+    uint64_t& outUncompressedBytes,
+    uint64_t& outFileCount
+) {
+    outUncompressedBytes = 0;
+    outFileCount = 0;
+
+    std::string zipPathStr(zipPath);
+    auto fp = Core::openFile(zipPathStr.c_str(), "rb");
+    if (!fp) return false;
+
+    if (std::fseek(fp.get(), 0, SEEK_END) != 0) return false;
+    long fileSize = std::ftell(fp.get());
+    if (fileSize < static_cast<long>(sizeof(EndOfCentralDir))) {
+        return false;
+    }
+
+    long searchLen = std::min(fileSize, 65536L + static_cast<long>(sizeof(EndOfCentralDir)));
+    long searchStart = fileSize - searchLen;
+    if (std::fseek(fp.get(), searchStart, SEEK_SET) != 0) return false;
+
+    std::vector<unsigned char> searchBuf(static_cast<size_t>(searchLen));
+    if (std::fread(searchBuf.data(), 1, static_cast<size_t>(searchLen), fp.get()) != static_cast<size_t>(searchLen)) {
+        return false;
+    }
+
+    long eocdOffset = -1;
+    for (long i = searchLen - static_cast<long>(sizeof(EndOfCentralDir)); i >= 0; --i) {
+        uint32_t sig = 0;
+        std::memcpy(&sig, &searchBuf[static_cast<size_t>(i)], sizeof(uint32_t));
+        if (sig == 0x06054b50U) {
+            eocdOffset = searchStart + i;
+            break;
+        }
+    }
+    if (eocdOffset < 0) return false;
+
+    if (std::fseek(fp.get(), eocdOffset, SEEK_SET) != 0) return false;
+    EndOfCentralDir eocd{};
+    if (std::fread(&eocd, sizeof(EndOfCentralDir), 1, fp.get()) != 1) {
+        return false;
+    }
+
+    if (static_cast<uint64_t>(eocd.cd_offset) + static_cast<uint64_t>(eocd.cd_size) > static_cast<uint64_t>(fileSize)) {
+        return false;
+    }
+
+    if (std::fseek(fp.get(), static_cast<long>(eocd.cd_offset), SEEK_SET) != 0) return false;
+    for (uint16_t i = 0; i < eocd.total_records; ++i) {
+        CentralHeader ch{};
+        if (std::fread(&ch, sizeof(CentralHeader), 1, fp.get()) != 1 || ch.signature != 0x02014b50U) {
+            return false;
+        }
+        long skipBytes = static_cast<long>(ch.filename_len) + static_cast<long>(ch.extra_len) + static_cast<long>(ch.comment_len);
+        if (skipBytes > 0 && std::fseek(fp.get(), skipBytes, SEEK_CUR) != 0) {
+            return false;
+        }
+        outUncompressedBytes += static_cast<uint64_t>(ch.uncompressed_size);
+        ++outFileCount;
+    }
+
+    return true;
+}
+
 bool ZipUtil::zipDirectory(
     std::string_view sourceDir,
     std::string_view outZipPath,
@@ -272,7 +337,7 @@ bool ZipUtil::zipDirectory(
         uint32_t compressedEnd = static_cast<uint32_t>(std::ftell(outZip.get()));
         uint32_t compressedSize = compressedEnd - compressedStart;
 
-        std::fseek(outZip.get(), localOffset + offsetof(LocalHeader, compressed_size), SEEK_SET);
+        std::fseek(outZip.get(), static_cast<long>(localOffset + offsetof(LocalHeader, compressed_size)), SEEK_SET);
         std::fwrite(&compressedSize, sizeof(uint32_t), 1, outZip.get());
         std::fseek(outZip.get(), compressedEnd, SEEK_SET);
 
@@ -462,6 +527,111 @@ bool ZipUtil::unzipToDirectory(
         std::fseek(fp.get(), nextCdPos, SEEK_SET);
     }
 
+    return true;
+}
+
+std::string ZipUtil::formatCrc32Hex(u32 crc) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08X", static_cast<unsigned int>(crc));
+    return std::string(buf);
+}
+
+bool ZipUtil::parseCrc32Hex(std::string_view hexStr, u32& outCrc) noexcept {
+    while (!hexStr.empty() && (hexStr.front() == ' ' || hexStr.front() == '\t')) {
+        hexStr.remove_prefix(1);
+    }
+    while (!hexStr.empty() && (hexStr.back() == ' ' || hexStr.back() == '\t')) {
+        hexStr.remove_suffix(1);
+    }
+    if (hexStr.size() >= 2 && hexStr[0] == '0' && (hexStr[1] == 'x' || hexStr[1] == 'X')) {
+        hexStr.remove_prefix(2);
+    }
+    if (hexStr.empty() || hexStr.size() > 8) return false;
+
+    uint32_t val = 0;
+    for (char c : hexStr) {
+        val <<= 4;
+        if (c >= '0' && c <= '9') val |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') val |= static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') val |= static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+    }
+    outCrc = val;
+    return true;
+}
+
+bool ZipUtil::calculateDirectoryCrc32(
+    std::string_view dirPath,
+    u32& outCrc,
+    uint64_t& outTotalBytes,
+    const std::atomic<bool>* cancelToken
+) {
+    outCrc = 0;
+    outTotalBytes = 0;
+
+    std::vector<std::string> files;
+    listFilesRecursive(dirPath, "", files);
+    if (files.empty()) {
+        return false;
+    }
+
+    struct NormalizedEntry {
+        std::string normalized;
+        std::string original;
+    };
+    std::vector<NormalizedEntry> entries;
+    entries.reserve(files.size());
+    for (const auto& f : files) {
+        std::string norm = f;
+        for (char& ch : norm) {
+            if (ch == '\\') ch = '/';
+        }
+        entries.push_back({std::move(norm), f});
+    }
+    std::sort(entries.begin(), entries.end(), [](const NormalizedEntry& a, const NormalizedEntry& b) {
+        return a.normalized < b.normalized;
+    });
+
+    constexpr size_t kDirHashBufferSize = 64 * 1024;
+    std::vector<unsigned char> buffer(kDirHashBufferSize);
+    uLong runningCrc = crc32(0L, Z_NULL, 0);
+
+    std::string base(dirPath);
+    if (!base.empty() && base.back() != '/' && base.back() != '\\') {
+        base.push_back('/');
+    }
+
+    for (const auto& item : entries) {
+        if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+            return false;
+        }
+
+        runningCrc = crc32(
+            runningCrc,
+            reinterpret_cast<const unsigned char*>(item.normalized.data()),
+            static_cast<uInt>(item.normalized.size())
+        );
+        const unsigned char sep = 0;
+        runningCrc = crc32(runningCrc, &sep, 1);
+
+        std::string fullPath = base + item.original;
+        auto fp = Core::openFile(fullPath.c_str(), "rb");
+        if (!fp) {
+            return false;
+        }
+
+        size_t bytesRead = 0;
+        while ((bytesRead = std::fread(buffer.data(), 1, kDirHashBufferSize, fp.get())) > 0) {
+            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                return false;
+            }
+            runningCrc = crc32(runningCrc, buffer.data(), static_cast<uInt>(bytesRead));
+            outTotalBytes += static_cast<uint64_t>(bytesRead);
+        }
+        runningCrc = crc32(runningCrc, &sep, 1);
+    }
+
+    outCrc = static_cast<u32>(runningCrc);
     return true;
 }
 

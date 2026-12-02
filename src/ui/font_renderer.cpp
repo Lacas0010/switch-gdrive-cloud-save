@@ -1,6 +1,15 @@
 #include "font_renderer.hpp"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "font8x16.hpp"
 #include "../utils/log.hpp"
 #include <cmath>
@@ -203,6 +212,105 @@ namespace UI {
             }
         }
         return totalWidth;
+    }
+
+    std::vector<std::string> FontRenderer::wrapText(
+        std::string_view text,
+        int maxWidth,
+        const std::function<int(std::string_view)>& measureFn
+    ) {
+        std::vector<std::string> lines;
+        if (text.empty()) return lines;
+        if (maxWidth <= 0 || !measureFn) {
+            lines.emplace_back(text);
+            return lines;
+        }
+
+        auto appendCharSplitToken = [&](std::string_view token, std::string& curLine) {
+            const char* p = token.data();
+            const char* end = p + token.size();
+            while (p < end) {
+                const char* charStart = p;
+                decodeUtf8(p, end);
+                std::string_view cp(charStart, static_cast<size_t>(p - charStart));
+                if (!curLine.empty()) {
+                    std::string candidate = curLine;
+                    candidate.append(cp);
+                    if (measureFn(candidate) > maxWidth) {
+                        lines.push_back(std::move(curLine));
+                        curLine.assign(cp);
+                        continue;
+                    }
+                }
+                curLine.append(cp);
+            }
+        };
+
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            size_t nl = text.find('\n', pos);
+            std::string_view rawLine = (nl == std::string_view::npos)
+                ? text.substr(pos)
+                : text.substr(pos, nl - pos);
+
+            if (rawLine.empty()) {
+                lines.emplace_back();
+            } else {
+                std::string curLine;
+                size_t i = 0;
+                while (i < rawLine.size()) {
+                    while (i < rawLine.size() && rawLine[i] == ' ') {
+                        ++i;
+                    }
+                    if (i >= rawLine.size()) break;
+
+                    size_t wordEnd = rawLine.find(' ', i);
+                    if (wordEnd == std::string_view::npos) {
+                        wordEnd = rawLine.size();
+                    }
+                    std::string_view word = rawLine.substr(i, wordEnd - i);
+                    i = wordEnd;
+
+                    if (curLine.empty()) {
+                        if (measureFn(word) <= maxWidth) {
+                            curLine.assign(word);
+                        } else {
+                            appendCharSplitToken(word, curLine);
+                        }
+                    } else {
+                        std::string candidate = curLine;
+                        candidate.push_back(' ');
+                        candidate.append(word);
+                        if (measureFn(candidate) <= maxWidth) {
+                            curLine = std::move(candidate);
+                        } else {
+                            lines.push_back(std::move(curLine));
+                            curLine.clear();
+                            if (measureFn(word) <= maxWidth) {
+                                curLine.assign(word);
+                            } else {
+                                appendCharSplitToken(word, curLine);
+                            }
+                        }
+                    }
+                }
+                lines.push_back(std::move(curLine));
+            }
+
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+            if (pos == text.size()) {
+                lines.emplace_back();
+                break;
+            }
+        }
+        return lines;
+    }
+
+    std::vector<std::string> FontRenderer::wrapText(std::string_view text, int pixelHeight, int maxWidth) {
+        return wrapText(text, maxWidth, [this, pixelHeight](std::string_view sv) -> int {
+            return measureTextWidth(sv, pixelHeight);
+        });
     }
 
 } // namespace UI

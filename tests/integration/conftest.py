@@ -5,6 +5,14 @@ import shutil
 import tempfile
 from typing import Dict, Any, Optional
 
+from mock_gdrive_server import MockGDriveServer
+
+@pytest.fixture
+def mock_gdrive_server():
+    """Sobe um servidor HTTP mock real da Google Drive API v3 em 127.0.0.1 para testes de integracao."""
+    with MockGDriveServer() as srv:
+        yield srv
+
 @pytest.fixture
 def temp_workspace():
     """Cria um diretorio temporario isolado para testes de I/O e remove ao finalizar."""

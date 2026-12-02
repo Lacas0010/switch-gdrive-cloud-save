@@ -15,6 +15,10 @@ namespace Network {
         std::time_t modifiedTime = 0;
         size_t size = 0;
         u64 titleId = 0;
+        u32 appCrc32 = 0;
+        bool hasAppCrc32 = false;
+        uint64_t appUncompressedSize = 0;
+        std::string appSourceDevice;
     };
 
     struct DriveSnapshotVersion {
@@ -51,6 +55,8 @@ namespace Network {
         void setAccessToken(std::string_view token) { m_accessToken = token; }
         void setRefreshToken(std::string_view token) { m_refreshToken = token; }
         void setFolderId(std::string_view id) { m_folderId = id; }
+        int getMaxSnapshots() const noexcept { return m_maxSnapshots; }
+        void setMaxSnapshots(int maxSnapshots) noexcept { m_maxSnapshots = (maxSnapshots < 0) ? 0 : maxSnapshots; }
 
         // Teste de conectividade com a API
         bool testConnection(std::string* outError = nullptr);
@@ -81,7 +87,16 @@ namespace Network {
             std::time_t timestampUtc,
             const std::atomic<bool>* cancelToken = nullptr,
             ProgressCallback onProgress = nullptr,
-            std::string* outError = nullptr
+            std::string* outError = nullptr,
+            uint64_t uncompressedSize = 0,
+            std::string* outRootFileId = nullptr,
+            std::string* outSnapshotFileId = nullptr
+        );
+
+        // Remove arquivo ou snapshot excedente no Google Drive (Garbage Collection)
+        bool deleteFile(
+            std::string_view fileId,
+            const std::atomic<bool>* cancelToken = nullptr
         );
 
         // Download de arquivo do Google Drive em blocos de 32 KB com checagem de cancelamento
@@ -132,13 +147,23 @@ namespace Network {
             std::string_view bearerToken = "",
             const std::atomic<bool>* cancelToken = nullptr
         );
+        bool httpDelete(
+            std::string_view url,
+            std::string_view bearerToken = "",
+            const std::atomic<bool>* cancelToken = nullptr
+        );
 
         // Utilitários JSON e URL
         static std::string extractJsonString(std::string_view json, std::string_view key);
+        static std::vector<DriveFileInfo> parseDriveFilesListResponse(std::string_view json);
         static std::string urlEncode(std::string_view value);
 
     private:
+        CURL* acquireReusableEasyHandle();
+
         std::mutex m_mutex;
+        std::mutex m_curlMutex;
+        Core::UniqueCurl m_easyHandle;
         std::string m_folderName;
         std::string m_folderId;
         std::string m_clientId;
@@ -146,6 +171,7 @@ namespace Network {
         std::string m_accessToken;
         std::string m_refreshToken;
         std::string m_configFilePath;
+        int m_maxSnapshots = 5;
 
         // Executa requisição curl configurando timeouts e callback de cancelamento
         CURLcode executeCurlRequest(

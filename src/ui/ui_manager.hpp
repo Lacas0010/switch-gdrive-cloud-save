@@ -11,6 +11,8 @@
 #include "../network/updater.hpp"
 #include "../storage/save_manager.hpp"
 #include <array>
+#include <string>
+#include <vector>
 
 namespace UI {
 
@@ -37,15 +39,26 @@ namespace UI {
         bool shouldExitForReload() const noexcept { return m_exitForReload; }
         u32 getDisplayWidth() const noexcept { return m_display.getWidth(); }
         u32 getDisplayHeight() const noexcept { return m_display.getHeight(); }
+        Display& getDisplay() noexcept { return m_display; }
+        const Display& getDisplay() const noexcept { return m_display; }
+        ScreenMain& getScreenMain() noexcept { return m_screenMain; }
+        ScreenSelect& getScreenSelect() noexcept { return m_screenSelect; }
+        ScreenRestore& getScreenRestore() noexcept { return m_screenRestore; }
 
     private:
         void activateMainCard(int sel);
         void activateSettingsOption(int option);
-        void renderSettingsScreen();
+        uint64_t computeCompositeStaticKey(Core::Screen curScreen) const;
+        void renderStaticContent(Core::Screen curScreen);
+        void renderDynamicContent(Core::Screen curScreen);
+        void renderSettingsStatic();
+        void renderSettingsDynamic();
         void renderOAuthModal();
-        void renderOperationModal();
+        void renderOperationModalStatic();
+        void renderOperationModalDynamic();
         void renderHelpModal();
-        void renderUpdateModal();
+        void renderUpdateModalStatic();
+        void renderUpdateModalDynamic();
 
         Core::StateMachine& m_stateMachine;
         Core::SyncEngine& m_engine;
@@ -63,6 +76,7 @@ namespace UI {
         int m_settingsOption;
         FocusLerp m_settingsFocusLerp;
         PressFlash m_settingsPressFlash;
+        Rect m_settingsFocusTarget{};
         std::array<FooterHitBox, 4> m_settingsFooterHits{};
         size_t m_settingsFooterHitCount;
 
@@ -74,6 +88,14 @@ namespace UI {
         Core::Screen m_updateReturnScreen;
         Rect m_updatePrimaryBtn{};
         Rect m_updateSecondaryBtn{};
+
+        std::string m_updateNotesCachedSource;
+        int m_updateNotesCachedWidth = 0;
+        std::vector<std::string> m_updateNotesLines;
+        int m_updateNotesScroll = 0;
+        int m_updateNotesMaxScroll = 0;
+        Rect m_updateNotesUpBtn{};
+        Rect m_updateNotesDownBtn{};
     };
 
 } // namespace UI

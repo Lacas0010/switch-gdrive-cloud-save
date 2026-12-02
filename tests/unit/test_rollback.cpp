@@ -1,6 +1,6 @@
 #include "catch.hpp"
 #include "switch_mock.hpp"
-#include "../../source/ZipHelper.hpp"
+#include "storage/zip_util.hpp"
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -43,7 +43,7 @@ static TransactionResult executeTransactionalRestore(
     }
 
     u32 fileCrc = 0;
-    if (!ZipHelper::calculateFileCrc32(incomingZipPath, fileCrc)) {
+    if (!Storage::ZipUtil::calculateFileCrc32(incomingZipPath, fileCrc)) {
         res.success = false;
         res.errorMessage = "Falha no calculo de CRC32 do arquivo recebido.";
         return res;
@@ -61,7 +61,7 @@ static TransactionResult executeTransactionalRestore(
     // 3. Backup Preventivo: salva dados atuais antes de tocar em qualquer arquivo
     MKDIR(backupStorageDir.c_str());
     std::vector<std::string> currentFiles;
-    ZipHelper::listFilesRecursive(savePartitionDir, "", currentFiles);
+    Storage::ZipUtil::listFilesRecursive(savePartitionDir, "", currentFiles);
     bool hadExistingData = !currentFiles.empty();
 
     char bakName[256];
@@ -72,7 +72,7 @@ static TransactionResult executeTransactionalRestore(
     res.preventiveBackupPath = bakPath;
 
     if (hadExistingData) {
-        if (!ZipHelper::zipDirectory(savePartitionDir, bakPath)) {
+        if (!Storage::ZipUtil::zipDirectory(savePartitionDir, bakPath)) {
             fsdevUnmountDevice("save");
             res.success = false;
             res.errorMessage = "Falha ao gerar backup preventivo local.";
@@ -81,13 +81,13 @@ static TransactionResult executeTransactionalRestore(
     }
 
     // 4. Limpa particao de save para receber snapshot
-    ZipHelper::cleanDirectory(savePartitionDir);
+    Storage::ZipUtil::cleanDirectory(savePartitionDir);
 
     // 5. Descompacta snapshot recebido
-    bool unzipOk = ZipHelper::unzipToDirectory(incomingZipPath, savePartitionDir);
+    bool unzipOk = Storage::ZipUtil::unzipToDirectory(incomingZipPath, savePartitionDir);
     std::vector<std::string> extractedFiles;
     if (unzipOk) {
-        ZipHelper::listFilesRecursive(savePartitionDir, "", extractedFiles);
+        Storage::ZipUtil::listFilesRecursive(savePartitionDir, "", extractedFiles);
     }
     bool extractionValid = (unzipOk && !extractedFiles.empty());
 
@@ -103,8 +103,8 @@ static TransactionResult executeTransactionalRestore(
         res.committed = false;
 
         if (hadExistingData) {
-            ZipHelper::cleanDirectory(savePartitionDir);
-            ZipHelper::unzipToDirectory(bakPath, savePartitionDir);
+            Storage::ZipUtil::cleanDirectory(savePartitionDir);
+            Storage::ZipUtil::unzipToDirectory(bakPath, savePartitionDir);
             fsdevCommitDevice("save"); // Recommit dos dados seguros do backup original
         }
 
@@ -157,7 +157,7 @@ TEST_CASE("Transactional Restore Engine - Preventive Backup & Atomic Rollback", 
         fclose(nf);
 
         std::string validZip = testRoot + "/valid_incoming.zip";
-        ZipHelper::zipDirectory(cloudSaveDir, validZip);
+        Storage::ZipUtil::zipDirectory(cloudSaveDir, validZip);
 
         // 3. Executa restauracao transacional
         TransactionResult tr = executeTransactionalRestore(testTitleId, testUid, validZip, saveDir, backupDir);

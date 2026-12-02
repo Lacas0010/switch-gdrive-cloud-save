@@ -18,7 +18,7 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.2.2
+APP_VERSION     := 0.3.0
 
 ARCH            := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
@@ -47,11 +47,17 @@ export DEPSDIR  := $(CURDIR)/$(BUILD)
 
 # Compila todos os modulos da arquitetura modular src/
 CPPFILES        := ../src/main.cpp \
+                   ../src/core/safety_guards.cpp \
                    ../src/core/sync_engine.cpp \
+                   ../src/core/sync_intelligence.cpp \
+                   ../src/network/curl_session.cpp \
                    ../src/network/drive_client.cpp \
                    ../src/network/oauth_manager.cpp \
+                   ../src/network/resumable_upload.cpp \
                    ../src/network/updater.cpp \
                    ../src/storage/save_manager.cpp \
+                   ../src/storage/space_guard.cpp \
+                   ../src/storage/sync_manifest.cpp \
                    ../src/storage/zip_util.cpp \
                    ../src/ui/font_renderer.cpp \
                    ../src/ui/icons.cpp \
@@ -113,7 +119,19 @@ main.o: $(TOPDIR)/../src/main.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
+safety_guards.o: $(TOPDIR)/../src/core/safety_guards.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
 sync_engine.o: $(TOPDIR)/../src/core/sync_engine.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+sync_intelligence.o: $(TOPDIR)/../src/core/sync_intelligence.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+curl_session.o: $(TOPDIR)/../src/network/curl_session.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
@@ -125,11 +143,23 @@ oauth_manager.o: $(TOPDIR)/../src/network/oauth_manager.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
+resumable_upload.o: $(TOPDIR)/../src/network/resumable_upload.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
 updater.o: $(TOPDIR)/../src/network/updater.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
 save_manager.o: $(TOPDIR)/../src/storage/save_manager.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+space_guard.o: $(TOPDIR)/../src/storage/space_guard.cpp
+	@echo "Compilando $(notdir $<)..."
+	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
+
+sync_manifest.o: $(TOPDIR)/../src/storage/sync_manifest.cpp
 	@echo "Compilando $(notdir $<)..."
 	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 

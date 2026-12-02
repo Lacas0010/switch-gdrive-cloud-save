@@ -40,6 +40,24 @@ namespace Storage {
 
         // Calcula CRC32 do arquivo em blocos de 32 KB
         static bool calculateFileCrc32(std::string_view filePath, u32& outCrc);
+
+        // Inspeciona o diretório central de um ZIP para somar tamanho descomprimido sem extrair
+        static bool inspectZipUncompressedSize(
+            std::string_view zipPath,
+            uint64_t& outUncompressedBytes,
+            uint64_t& outFileCount
+        );
+
+        // Calcula CRC32 determinístico de um diretório em streaming (buffer 64 KB, caminhos ordenados)
+        static bool calculateDirectoryCrc32(
+            std::string_view dirPath,
+            u32& outCrc,
+            uint64_t& outTotalBytes,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
+
+        static std::string formatCrc32Hex(u32 crc);
+        static bool parseCrc32Hex(std::string_view hexStr, u32& outCrc) noexcept;
     };
 
 } // namespace Storage

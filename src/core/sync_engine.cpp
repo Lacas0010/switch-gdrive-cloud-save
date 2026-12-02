@@ -1,8 +1,11 @@
 #include "sync_engine.hpp"
+#include "safety_guards.hpp"
+#include "sync_intelligence.hpp"
 #include "../storage/zip_util.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
 #include <cstdio>
+#include <unordered_map>
 #include <sys/stat.h>
 
 #if defined(_WIN32)
@@ -195,6 +198,7 @@ namespace Core {
     }
 
     void SyncEngine::doBackupAll() {
+        AutoSleepGuard sleepGuard;
         Storage::SaveManager::getActiveAccount(m_activeUid);
         std::vector<Storage::GameSaveInfo> localSaves = m_saveManager.listAvailableSaves(m_activeUid);
 
@@ -210,6 +214,14 @@ namespace Core {
         MKDIR_S("sdmc:/config/gdrive-sync");
         MKDIR_S("sdmc:/config/gdrive-sync/temp");
 
+        std::string uidStr = Storage::SaveManager::formatUid(m_activeUid);
+        std::unordered_map<u64, Network::DriveFileInfo> remoteByTitle;
+        for (auto& rf : m_client.listDriveSaves(nullptr, &m_cancelRequested)) {
+            if (rf.titleId != 0) {
+                remoteByTitle[rf.titleId] = std::move(rf);
+            }
+        }
+
         size_t total = localSaves.size();
         for (size_t i = 0; i < total; ++i) {
             if (m_cancelRequested.load(std::memory_order_relaxed)) break;
@@ -222,12 +234,17 @@ namespace Core {
             {
                 std::lock_guard<std::mutex> lock(m_statusMutex);
                 m_currentGame = "Title " + std::string(tidHex);
-                m_statusDetail = "Compactando save local...";
+                m_statusDetail = "Verificando integridade e mudanças locais...";
                 m_progress.store(static_cast<float>(i) / static_cast<float>(total), std::memory_order_relaxed);
             }
 
             std::string tempZip = "sdmc:/config/gdrive-sync/temp/backup_" + std::string(tidHex) + ".zip";
             std::remove(tempZip.c_str());
+
+            u32 dirCrc = 0;
+            uint64_t dirUncompBytes = 0;
+            bool hasDirCrc = false;
+            bool remoteRootExists = (remoteByTitle.find(tid) != remoteByTitle.end());
 
 #ifdef __SWITCH__
             Core::ScopedMountedSave mountGuard(tid, m_activeUid, true);
@@ -236,6 +253,21 @@ namespace Core {
                 m_summary.failCount++;
                 m_summary.logMessages.push_back("Falha ao montar save: " + std::string(tidHex));
                 continue;
+            }
+
+            hasDirCrc = Storage::ZipUtil::calculateDirectoryCrc32("save:/", dirCrc, dirUncompBytes, &m_cancelRequested);
+            Storage::ManifestEntry manifestEntry;
+            bool hasManifestEntry = m_manifest.getEntry(uidStr, tid, manifestEntry);
+            if (Core::shouldSkipUnchangedBackup(hasDirCrc, dirCrc, hasManifestEntry, manifestEntry, remoteRootExists)) {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
+                m_summary.skippedCount++;
+                m_summary.logMessages.push_back("Inalterado (pulado): " + std::string(tidHex));
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
+                m_statusDetail = "Compactando save local...";
             }
 
             bool zipOk = Storage::ZipUtil::zipDirectory("save:/", tempZip, &m_cancelRequested);
@@ -251,11 +283,21 @@ namespace Core {
             MKDIR_S(mockDir.c_str());
             FILE* mf = std::fopen((mockDir + "/data.bin").c_str(), "wb");
             if (mf) { std::fwrite("DATA", 1, 4, mf); std::fclose(mf); }
+            hasDirCrc = Storage::ZipUtil::calculateDirectoryCrc32(mockDir, dirCrc, dirUncompBytes, &m_cancelRequested);
+            Storage::ManifestEntry manifestEntry;
+            bool hasManifestEntry = m_manifest.getEntry(uidStr, tid, manifestEntry);
+            if (Core::shouldSkipUnchangedBackup(hasDirCrc, dirCrc, hasManifestEntry, manifestEntry, remoteRootExists)) {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
+                m_summary.skippedCount++;
+                m_summary.logMessages.push_back("Inalterado (pulado): " + std::string(tidHex));
+                continue;
+            }
             Storage::ZipUtil::zipDirectory(mockDir, tempZip, &m_cancelRequested);
 #endif
 
-            u32 crc = 0;
-            Storage::ZipUtil::calculateFileCrc32(tempZip, crc);
+            u32 zipCrc = 0;
+            Storage::ZipUtil::calculateFileCrc32(tempZip, zipCrc);
+            u32 effectiveCrc = hasDirCrc ? dirCrc : zipCrc;
             std::time_t now = Utils::TimeUtil::getNowUtc();
 
             {
@@ -264,28 +306,45 @@ namespace Core {
             }
 
             std::string upErr;
+            std::string uploadedRootId;
+            std::string uploadedSnapId;
             bool upOk = m_client.uploadSaveLockstep(
                 tid,
-                Storage::SaveManager::formatUid(m_activeUid),
+                uidStr,
                 tempZip,
-                crc,
+                effectiveCrc,
                 now,
                 &m_cancelRequested,
                 [this, i, total](float p, size_t, size_t) {
                     float overall = (static_cast<float>(i) + p) / static_cast<float>(total);
                     m_progress.store(overall, std::memory_order_relaxed);
                 },
-                &upErr
+                &upErr,
+                dirUncompBytes,
+                &uploadedRootId,
+                &uploadedSnapId
             );
 
             std::remove(tempZip.c_str());
 
-            std::lock_guard<std::mutex> lock(m_statusMutex);
             if (upOk) {
                 m_saveManager.setLocalSaveTimestamp(tid, now);
+                Storage::ManifestEntry updated;
+                updated.profileUid = uidStr;
+                updated.titleId = tid;
+                updated.lastSyncedCrc32 = effectiveCrc;
+                updated.hasCrc = true;
+                updated.lastSyncedDriveId = uploadedRootId;
+                updated.lastSyncedModifiedTime = now;
+                updated.lastUncompressedSize = dirUncompBytes;
+                m_manifest.upsertEntry(updated);
+                runPostUploadSnapshotGc(tid, uidStr, uploadedRootId, uploadedSnapId);
+
+                std::lock_guard<std::mutex> lock(m_statusMutex);
                 m_summary.successCount++;
                 m_summary.logMessages.push_back("Backup concluído: " + std::string(tidHex));
             } else {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
                 m_summary.failCount++;
                 m_summary.logMessages.push_back("Erro no upload: " + std::string(tidHex) + " (" + upErr + ")");
             }
@@ -299,6 +358,7 @@ namespace Core {
     }
 
     void SyncEngine::doRestoreAll() {
+        AutoSleepGuard sleepGuard;
         std::string listErr;
         std::vector<Network::DriveFileInfo> driveSaves = m_client.listDriveSaves(&listErr, &m_cancelRequested);
 
@@ -367,6 +427,17 @@ namespace Core {
             std::lock_guard<std::mutex> lock(m_statusMutex);
             if (res.success) {
                 m_saveManager.setLocalSaveTimestamp(tid, driveTs);
+                if (file.hasAppCrc32) {
+                    Storage::ManifestEntry updated;
+                    updated.profileUid = Storage::SaveManager::formatUid(m_activeUid);
+                    updated.titleId = tid;
+                    updated.lastSyncedCrc32 = file.appCrc32;
+                    updated.hasCrc = true;
+                    updated.lastSyncedDriveId = file.id;
+                    updated.lastSyncedModifiedTime = driveTs;
+                    updated.lastUncompressedSize = file.appUncompressedSize;
+                    m_manifest.upsertEntry(updated);
+                }
                 m_summary.successCount++;
                 m_summary.logMessages.push_back("Restaurado com sucesso: " + file.name);
             } else {
@@ -383,6 +454,7 @@ namespace Core {
     }
 
     void SyncEngine::doBackupSingle() {
+        AutoSleepGuard sleepGuard;
         Storage::SaveManager::getActiveAccount(m_activeUid);
         u64 tid = m_targetTitleId;
         char tidHex[32];
@@ -401,6 +473,10 @@ namespace Core {
             m_progress.store(0.2f, std::memory_order_relaxed);
         }
 
+        u32 dirCrc = 0;
+        uint64_t dirUncompBytes = 0;
+        bool hasDirCrc = false;
+
 #ifdef __SWITCH__
         Core::ScopedMountedSave mountGuard(tid, m_activeUid, true);
         if (!mountGuard.isMounted()) {
@@ -412,6 +488,7 @@ namespace Core {
             m_summary.logMessages.push_back("Falha ao montar save local: " + std::string(tidHex));
             return;
         }
+        hasDirCrc = Storage::ZipUtil::calculateDirectoryCrc32("save:/", dirCrc, dirUncompBytes, &m_cancelRequested);
         bool zipOk = Storage::ZipUtil::zipDirectory("save:/", tempZip, &m_cancelRequested);
         if (!zipOk) {
             std::lock_guard<std::mutex> lock(m_statusMutex);
@@ -427,11 +504,13 @@ namespace Core {
         MKDIR_S(mockDir.c_str());
         FILE* mf = std::fopen((mockDir + "/data.bin").c_str(), "wb");
         if (mf) { std::fwrite("DATA", 1, 4, mf); std::fclose(mf); }
+        hasDirCrc = Storage::ZipUtil::calculateDirectoryCrc32(mockDir, dirCrc, dirUncompBytes, &m_cancelRequested);
         Storage::ZipUtil::zipDirectory(mockDir, tempZip, &m_cancelRequested);
 #endif
 
-        u32 crc = 0;
-        Storage::ZipUtil::calculateFileCrc32(tempZip, crc);
+        u32 zipCrc = 0;
+        Storage::ZipUtil::calculateFileCrc32(tempZip, zipCrc);
+        u32 effectiveCrc = hasDirCrc ? dirCrc : zipCrc;
         std::time_t now = Utils::TimeUtil::getNowUtc();
 
         {
@@ -440,26 +519,45 @@ namespace Core {
             m_progress.store(0.5f, std::memory_order_relaxed);
         }
 
+        std::string uidStr = Storage::SaveManager::formatUid(m_activeUid);
         std::string upErr;
+        std::string uploadedRootId;
+        std::string uploadedSnapId;
         bool upOk = m_client.uploadSaveLockstep(
             tid,
-            Storage::SaveManager::formatUid(m_activeUid),
+            uidStr,
             tempZip,
-            crc,
+            effectiveCrc,
             now,
             &m_cancelRequested,
             [this](float p, size_t, size_t) {
                 m_progress.store(0.5f + p * 0.5f, std::memory_order_relaxed);
             },
-            &upErr
+            &upErr,
+            dirUncompBytes,
+            &uploadedRootId,
+            &uploadedSnapId
         );
         std::remove(tempZip.c_str());
+
+        if (upOk) {
+            m_saveManager.setLocalSaveTimestamp(tid, now);
+            Storage::ManifestEntry updated;
+            updated.profileUid = uidStr;
+            updated.titleId = tid;
+            updated.lastSyncedCrc32 = effectiveCrc;
+            updated.hasCrc = true;
+            updated.lastSyncedDriveId = uploadedRootId;
+            updated.lastSyncedModifiedTime = now;
+            updated.lastUncompressedSize = dirUncompBytes;
+            m_manifest.upsertEntry(updated);
+            runPostUploadSnapshotGc(tid, uidStr, uploadedRootId, uploadedSnapId);
+        }
 
         std::lock_guard<std::mutex> lock(m_statusMutex);
         m_summary.finished = true;
         m_summary.totalProcessed = 1;
         if (upOk) {
-            m_saveManager.setLocalSaveTimestamp(tid, now);
             m_summary.successCount = 1;
             m_summary.success = true;
             m_summary.logMessages.push_back("Backup concluído: " + (m_targetDisplayName.empty() ? std::string(tidHex) : m_targetDisplayName));
@@ -472,6 +570,7 @@ namespace Core {
     }
 
     void SyncEngine::doRestoreSingle() {
+        AutoSleepGuard sleepGuard;
         Storage::SaveManager::getActiveAccount(m_activeUid);
         const auto& file = m_targetDriveFile;
         u64 tid = file.titleId;
@@ -525,6 +624,17 @@ namespace Core {
         m_summary.totalProcessed = 1;
         if (res.success) {
             m_saveManager.setLocalSaveTimestamp(tid, file.modifiedTime);
+            if (file.hasAppCrc32) {
+                Storage::ManifestEntry updated;
+                updated.profileUid = Storage::SaveManager::formatUid(m_activeUid);
+                updated.titleId = tid;
+                updated.lastSyncedCrc32 = file.appCrc32;
+                updated.hasCrc = true;
+                updated.lastSyncedDriveId = file.id;
+                updated.lastSyncedModifiedTime = file.modifiedTime;
+                updated.lastUncompressedSize = file.appUncompressedSize;
+                m_manifest.upsertEntry(updated);
+            }
             m_summary.successCount = 1;
             m_summary.success = true;
             m_summary.logMessages.push_back("Restaurado: " + (m_targetDisplayName.empty() ? file.name : m_targetDisplayName));
@@ -553,6 +663,27 @@ namespace Core {
             m_summary.logMessages.push_back("Falha na conexão: " + err);
         }
         m_progress.store(1.0f, std::memory_order_relaxed);
+    }
+
+    void SyncEngine::runPostUploadSnapshotGc(
+        u64 titleId,
+        std::string_view uidStr,
+        std::string_view rootFileId,
+        std::string_view newSnapId
+    ) {
+        int maxSnaps = m_client.getMaxSnapshots();
+        if (maxSnaps <= 0) return;
+
+        auto versions = m_client.listGameVersions(titleId, uidStr, nullptr, &m_cancelRequested);
+        auto toDelete = Core::selectSnapshotsToDelete(versions, maxSnaps, rootFileId, newSnapId);
+        for (const auto& fid : toDelete) {
+            if (m_cancelRequested.load(std::memory_order_relaxed)) break;
+            if (!m_client.deleteFile(fid, &m_cancelRequested)) {
+                Utils::Logger::log("GC", ("Falha não-fatal ao remover snapshot excedente: " + fid).c_str());
+            } else {
+                Utils::Logger::log("GC", ("Snapshot excedente removido: " + fid).c_str());
+            }
+        }
     }
 
 } // namespace Core

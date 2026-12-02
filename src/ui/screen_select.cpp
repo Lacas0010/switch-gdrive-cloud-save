@@ -31,7 +31,19 @@ namespace UI {
         if (m_scrollOffset > m_selectedIndex) {
             m_scrollOffset = m_selectedIndex;
         }
+        ++m_dataRevision;
         m_focusLerp.reset();
+    }
+
+    uint64_t ScreenSelect::getStaticStateKey() const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        h = fnv1aMix(h, static_cast<uint64_t>(m_games.size()));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_selectedIndex));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_scrollOffset));
+        h = fnv1aMix(h, m_dataRevision);
+        u8 activeFlash = (m_pressFlash.framesLeft > 0) ? m_pressFlash.alphaFor(m_pressFlash.targetId) : 0;
+        h = fnv1aMix(h, (static_cast<uint64_t>(m_pressFlash.targetId) << 8) | static_cast<uint64_t>(activeFlash));
+        return h;
     }
 
     u64 ScreenSelect::getSelectedTitleId() const noexcept {
@@ -125,7 +137,7 @@ namespace UI {
         return SelectTouchAction::NONE;
     }
 
-    void ScreenSelect::render() {
+    void ScreenSelect::renderStatic() {
         int dispW = static_cast<int>(m_display.getWidth());
         int dispH = static_cast<int>(m_display.getHeight());
         int marginX = m_display.s(30);
@@ -168,19 +180,12 @@ namespace UI {
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(54), "Nenhum save de jogo encontrado no console.", m_display.s(19), Colors::TEXT_PRIMARY);
             m_display.drawText(startX + m_display.s(28), startY + m_display.s(88), "Inicie um título ao menos uma vez ou utilize Restaurar da Nuvem.", m_display.s(15), Colors::TEXT_MUTED);
         } else {
-            Rect targetFocusRect{};
-            bool hasFocusRect = false;
-
             int endIndex = std::min(static_cast<int>(m_games.size()), m_scrollOffset + kMaxVisible);
             for (int i = m_scrollOffset; i < endIndex; ++i) {
                 int y = startY + (i - m_scrollOffset) * (cardH + spacing);
                 bool isSelected = (i == m_selectedIndex);
 
                 m_display.drawElevatedSurface(startX, y, cardW, cardH, radius, isSelected, false, m_pressFlash.alphaFor(i));
-                if (isSelected) {
-                    targetFocusRect = Rect{startX, y, cardW, cardH};
-                    hasFocusRect = true;
-                }
 
                 u64 tid = m_games[static_cast<size_t>(i)].titleId;
                 const auto& meta = m_textures.getGameMetadata(tid);
@@ -242,11 +247,6 @@ namespace UI {
                 m_display.drawTextTruncated(dateX, subY, tsStr, subH, std::max(m_display.s(40), textX + textMaxW - dateX), Colors::TEXT_SECONDARY);
             }
 
-            if (hasFocusRect) {
-                Rect lerped = m_focusLerp.update(targetFocusRect);
-                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
-            }
-
             if (hasScroll) {
                 int scrollX = dispW - m_display.s(76);
                 int btnW = m_display.s(46);
@@ -272,7 +272,35 @@ namespace UI {
         };
         m_footerHitCount = sizeof(kPrompts) / sizeof(kPrompts[0]);
         m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
+    }
+
+    void ScreenSelect::renderDynamic() {
+        static constexpr int kMaxVisible = 5;
+        if (!m_games.empty()) {
+            int dispW = static_cast<int>(m_display.getWidth());
+            int marginX = m_display.s(30);
+            bool hasScroll = (static_cast<int>(m_games.size()) > kMaxVisible);
+            int startX = marginX;
+            int startY = m_display.s(82);
+            int cardW = hasScroll ? (dispW - m_display.s(124)) : (dispW - 2 * marginX);
+            int cardH = m_display.s(94);
+            int spacing = m_display.s(12);
+            int radius = m_display.s(10);
+
+            int endIndex = std::min(static_cast<int>(m_games.size()), m_scrollOffset + kMaxVisible);
+            if (m_selectedIndex >= m_scrollOffset && m_selectedIndex < endIndex) {
+                int y = startY + (m_selectedIndex - m_scrollOffset) * (cardH + spacing);
+                Rect targetFocusRect{startX, y, cardW, cardH};
+                Rect lerped = m_focusLerp.update(targetFocusRect);
+                m_display.drawFocusBorder(lerped.x, lerped.y, lerped.w, lerped.h, radius);
+            }
+        }
         m_pressFlash.tick();
+    }
+
+    void ScreenSelect::render() {
+        renderStatic();
+        renderDynamic();
     }
 
 } // namespace UI

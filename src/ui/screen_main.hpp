@@ -34,8 +34,11 @@ namespace UI {
         void triggerPressFlash() noexcept { m_pressFlash.trigger(m_selectedCard); }
         void handleInput(u64 kDown);
         MainTouchAction handleTouch(const TouchEvent& touch);
+        void renderStatic();
+        void renderDynamic();
         void render();
 
+        uint64_t getStaticStateKey() const noexcept;
         int getSelectedIndex() const noexcept { return m_selectedCard; }
 
     private:
@@ -49,9 +52,9 @@ namespace UI {
 
         void ensureFocusConsistent();
         BentoLayout computeBentoLayout(bool configured) const noexcept;
-        void renderHeader();
+        void renderHeader(bool drawDynamicDot);
         void renderLeftStatus();
-        void renderRightBento();
+        void renderRightBentoStatic();
         void renderActionCard(const Rect& bounds, int cardId, const char* title, const char* line1, const char* line2, bool dimmed, bool focused);
         void renderShowcaseCard(const Rect& bounds, bool configured, bool focused);
         void renderFooter();
@@ -65,6 +68,7 @@ namespace UI {
         int m_selectedCard;
         int m_lastTopColumn;
         bool m_lastConfigured;
+        u64 m_dataRevision = 1;
 
         FocusLerp m_focusLerp;
         PressFlash m_pressFlash;

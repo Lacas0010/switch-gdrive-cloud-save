@@ -2,6 +2,7 @@
 #include "../common.hpp"
 #include "../network/drive_client.hpp"
 #include "../storage/save_manager.hpp"
+#include "../storage/sync_manifest.hpp"
 #include "state_machine.hpp"
 #include <thread>
 #include <atomic>
@@ -16,6 +17,7 @@ namespace Core {
         bool success = false;
         int totalProcessed = 0;
         int successCount = 0;
+        int skippedCount = 0;
         int failCount = 0;
         std::vector<std::string> logMessages;
     };
@@ -52,10 +54,17 @@ namespace Core {
         void doBackupSingle();
         void doRestoreSingle();
         void doTestConnection();
+        void runPostUploadSnapshotGc(
+            u64 titleId,
+            std::string_view uidStr,
+            std::string_view rootFileId,
+            std::string_view newSnapId
+        );
 
         Network::DriveClient& m_client;
         Storage::SaveManager& m_saveManager;
         StateMachine& m_stateMachine;
+        Storage::SyncManifest m_manifest;
 
         std::thread m_workerThread;
         std::atomic<bool> m_isRunning;

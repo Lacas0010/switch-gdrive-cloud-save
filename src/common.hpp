@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef APP_VERSION_STR
-#define APP_VERSION_STR "0.2.2"
+#define APP_VERSION_STR "0.3.0"
 #endif
 
 #ifdef __SWITCH__
@@ -80,6 +80,16 @@ namespace Core {
         }
     };
     using UniqueCurlSlist = std::unique_ptr<curl_slist, CurlSlistDeleter>;
+
+    // RAII para CURLSH* (cache compartilhado de sessões TLS e DNS)
+    struct CurlShareDeleter {
+        void operator()(CURLSH* share) const noexcept {
+            if (share) {
+                curl_share_cleanup(share);
+            }
+        }
+    };
+    using UniqueCurlShare = std::unique_ptr<CURLSH, CurlShareDeleter>;
 #endif
 
     // RAII generico para saida antecipada segura (Scope Exit Guard)

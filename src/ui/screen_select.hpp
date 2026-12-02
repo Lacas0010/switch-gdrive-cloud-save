@@ -29,8 +29,11 @@ namespace UI {
         void triggerPressFlash() noexcept { m_pressFlash.trigger(m_selectedIndex); }
         void handleInput(u64 kDown);
         SelectTouchAction handleTouch(const TouchEvent& touch);
+        void renderStatic();
+        void renderDynamic();
         void render();
 
+        uint64_t getStaticStateKey() const noexcept;
         u64 getSelectedTitleId() const noexcept;
 
     private:
@@ -42,6 +45,7 @@ namespace UI {
         std::vector<Storage::GameSaveInfo> m_games;
         int m_selectedIndex;
         int m_scrollOffset;
+        u64 m_dataRevision = 1;
 
         FocusLerp m_focusLerp;
         PressFlash m_pressFlash;

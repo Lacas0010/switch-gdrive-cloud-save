@@ -1,28 +1,8 @@
 #pragma once
-#include <cstdint>
+#include "common.hpp"
 #include <cstring>
 #include <string>
 #include <vector>
-
-// Libnx primitive types
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int8_t s8;
-typedef int16_t s16;
-typedef int32_t s32;
-typedef int64_t s64;
-typedef uint32_t Result;
-
-#define R_SUCCEEDED(res) ((res) == 0)
-#define R_FAILED(res)    ((res) != 0)
-
-struct AccountUid {
-    u64 uid[2];
-    bool operator==(const AccountUid& o) const { return uid[0] == o.uid[0] && uid[1] == o.uid[1]; }
-    bool operator!=(const AccountUid& o) const { return !(*this == o); }
-};
 
 // State tracker for mocked Horizon OS fsdev services
 struct FsDevMockState {
@@ -53,6 +33,7 @@ inline FsDevMockState& getFsDevMock() {
 }
 
 inline Result fsdevMountSaveData(const char* name, u64 titleId, AccountUid uid) {
+    (void)name;
     auto& mock = getFsDevMock();
     if (mock.simulateMountFailure) return 0x202;
     mock.saveMounted = true;
@@ -63,6 +44,7 @@ inline Result fsdevMountSaveData(const char* name, u64 titleId, AccountUid uid) 
 }
 
 inline Result fsdevMountDeviceSaveData(const char* name, u64 titleId) {
+    (void)name;
     auto& mock = getFsDevMock();
     if (mock.simulateMountFailure) return 0x202;
     mock.saveMounted = true;
@@ -72,6 +54,7 @@ inline Result fsdevMountDeviceSaveData(const char* name, u64 titleId) {
 }
 
 inline Result fsdevCommitDevice(const char* name) {
+    (void)name;
     auto& mock = getFsDevMock();
     mock.commitCallCount++;
     if (mock.simulateCommitFailure) return 0x404;
@@ -79,6 +62,7 @@ inline Result fsdevCommitDevice(const char* name) {
 }
 
 inline Result fsdevUnmountDevice(const char* name) {
+    (void)name;
     auto& mock = getFsDevMock();
     mock.unmountCallCount++;
     mock.saveMounted = false;

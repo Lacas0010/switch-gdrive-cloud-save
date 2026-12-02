@@ -1,6 +1,7 @@
 #pragma once
 #include "renderer2d.hpp"
 #include "texture_cache.hpp"
+#include "../core/sync_intelligence.hpp"
 #include "../storage/save_manager.hpp"
 #include "../network/drive_client.hpp"
 #include <array>
@@ -17,6 +18,9 @@ namespace UI {
         bool hasLocalSave = false;
         size_t localSizeBytes = 0;
         std::time_t localModifiedTime = 0;
+        bool hasLocalCrc = false;
+        u32 localCrc = 0;
+        Core::SyncConflictStatus conflictStatus = Core::SyncConflictStatus::IN_SYNC;
     };
 
     enum class RestoreTouchAction {
@@ -44,11 +48,27 @@ namespace UI {
         void poll();
         void handleInput(u64 kDown);
         RestoreTouchAction handleTouch(const TouchEvent& touch);
+        void renderStatic();
+        void renderDynamic();
         void render();
 
+        uint64_t getStaticStateKey() const;
         bool isLoading() const noexcept { return m_loading.load(std::memory_order_relaxed); }
         bool hasSelectedCandidate() const;
         RestoreCandidate getSelectedCandidate() const;
+
+        bool isConflictConfirmOpen() const noexcept { return m_conflictConfirmOpen; }
+        int getConflictConfirmFocus() const noexcept { return m_conflictConfirmFocus; }
+        void openConflictConfirm() noexcept {
+            m_conflictConfirmOpen = true;
+            m_conflictConfirmFocus = 0;
+            m_dataRevision.fetch_add(1, std::memory_order_relaxed);
+        }
+        void closeConflictConfirm() noexcept {
+            m_conflictConfirmOpen = false;
+            m_conflictConfirmFocus = 0;
+            m_dataRevision.fetch_add(1, std::memory_order_relaxed);
+        }
 
     private:
         void fetchWorker();
@@ -72,9 +92,15 @@ namespace UI {
         std::thread m_fetchThread;
         std::atomic<bool> m_loading;
         std::atomic<bool> m_cancelFetch;
+        std::atomic<u64> m_dataRevision{1};
 
         std::array<FooterHitBox, 5> m_footerHits{};
         size_t m_footerHitCount;
+
+        bool m_conflictConfirmOpen = false;
+        int m_conflictConfirmFocus = 0;
+        Rect m_conflictCancelBtn{};
+        Rect m_conflictConfirmBtn{};
     };
 
 } // namespace UI

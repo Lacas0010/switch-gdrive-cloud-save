@@ -4,6 +4,22 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- **Blindagem de Hardware & Espaço (`Core::AutoSleepGuard` e `Storage::SpaceGuard`):** Bloqueio RAII aninhado contra auto-sleep (`appletSetAutoSleepDisabled`) durante backups, restaurações e atualizações; inspeção prévia do tamanho descomprimido PKZIP (`ZipUtil::inspectZipUncompressedSize`) e checagem preventiva de espaço livre no SD/NAND com aborto não-destrutivo antes de sobrescrever `save:/`.
+- **Rede Otimizada (`Network::CurlSharePool` e `Network::ResumableUpload`):** Pool compartilhado `CURLSH` (DNS/SSL) com reutilização persistente de handles `CURL*` e TCP keep-alive; protocolo `uploadType=resumable` em blocos de 2 MB para saves >= 5 MB com retentativas e recuperação `308`/`503`.
+- **Sincronização Inteligente (`appProperties`, Manifesto & Snapshot GC):** Cálculo CRC32 determinístico de diretório em streaming (`ZipUtil::calculateDirectoryCrc32`), manifesto local atômico (`Storage::SyncManifest`), pulo automático de saves inalterados (`Inalterados (pulados)` no resumo pós-operação), matriz de 5 estados com detecção de **Conflito divergente** e confirmação explícita em *Restaurar da Nuvem*, além de rotação automática de snapshots antigos configurável via `max_snapshots` (padrão `5`).
+- **Cache de Camada Estática (60 FPS):** Buffer persistente `m_staticCache` com chaveamento FNV-1a (`beginStaticLayer`/`endStaticLayer`) separando elementos estáticos e dinâmicos em todas as telas e modais, reduzindo redraws de CPU em `1280×720` e `1920×1080`.
+- **Suíte Local Host-First & Servidor Mock Drive v3:** Runner unificado (`python tests/run_tests.py` / `./tests/run_tests.sh`) com validação estrita `-Werror` em todo `src/`, testes Catch2 unitários e de equivalência pixel a pixel (`unit_core` + `unit_ui_cache`) e servidor HTTP mock local da Google Drive API v3 em `pytest`.
+
+### Changed
+- **Auto-Updater Legível (`Updater::formatReleaseNotes` + `FontRenderer::wrapText`):** Sanitização de notas de release em Markdown (removendo marcações sem corromper `snake_case`) e quebra de linha proporcional medida em pixels com suporte à rolagem por direcional e Touchscreen no `UPDATE_MODAL`.
+- **Parser JSON Brace-Depth (`DriveClient`):** Extração robusta de `appProperties` aninhado em respostas da Google Drive API v3 mantendo retrocompatibilidade integral com backups legados sem metadados estendidos.
+- **Previews Atualizadas:** Atualização das capturas em `previews/` e `screenshot.jpg` refletindo o indicador de `Conflito divergente`, contador `Inalterados (pulados)` e notas sanitizadas no modal de atualização.
+
+---
+
 ## [0.2.2] - 2026-12-01
 
 ### Added

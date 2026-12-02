@@ -1,4 +1,6 @@
 #include "updater.hpp"
+#include "curl_session.hpp"
+#include "../core/safety_guards.hpp"
 #include "../utils/log.hpp"
 #include <algorithm>
 #include <cctype>
@@ -223,30 +225,27 @@ namespace Network {
             return true;
         }
 
-        std::string sanitizeReleaseNotes(std::string_view raw) {
-            std::string out;
-            out.reserve(std::min<size_t>(raw.size(), 512));
+        bool isWordCharAscii(unsigned char c) noexcept {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80U;
+        }
 
-            bool lastWasNewline = false;
+        std::string filterValidUtf8Text(std::string_view raw, size_t maxChars) {
+            std::string out;
+            out.reserve(std::min<size_t>(raw.size(), maxChars));
             size_t i = 0;
-            while (i < raw.size() && out.size() < 480) {
+            while (i < raw.size() && out.size() < maxChars) {
                 unsigned char c = static_cast<unsigned char>(raw[i]);
                 if (c == '\r') {
                     ++i;
                     continue;
                 }
                 if (c == '\n') {
-                    if (!out.empty() && !lastWasNewline) {
-                        out.push_back('\n');
-                        lastWasNewline = true;
-                    }
+                    out.push_back('\n');
                     ++i;
                     continue;
                 }
                 if (c == '\t') {
-                    if (!out.empty() && out.back() != ' ' && out.back() != '\n') {
-                        out.push_back(' ');
-                    }
+                    out.push_back(' ');
                     ++i;
                     continue;
                 }
@@ -254,19 +253,19 @@ namespace Network {
                     ++i;
                     continue;
                 }
-
-                lastWasNewline = false;
                 if (c < 0x80U) {
                     out.push_back(static_cast<char>(c));
                     ++i;
                 } else if ((c & 0xE0U) == 0xC0U && i + 1 < raw.size() &&
                            (static_cast<unsigned char>(raw[i + 1]) & 0xC0U) == 0x80U) {
+                    if (out.size() + 2 > maxChars) break;
                     out.push_back(raw[i]);
                     out.push_back(raw[i + 1]);
                     i += 2;
                 } else if ((c & 0xF0U) == 0xE0U && i + 2 < raw.size() &&
                            (static_cast<unsigned char>(raw[i + 1]) & 0xC0U) == 0x80U &&
                            (static_cast<unsigned char>(raw[i + 2]) & 0xC0U) == 0x80U) {
+                    if (out.size() + 3 > maxChars) break;
                     out.push_back(raw[i]);
                     out.push_back(raw[i + 1]);
                     out.push_back(raw[i + 2]);
@@ -275,6 +274,7 @@ namespace Network {
                            (static_cast<unsigned char>(raw[i + 1]) & 0xC0U) == 0x80U &&
                            (static_cast<unsigned char>(raw[i + 2]) & 0xC0U) == 0x80U &&
                            (static_cast<unsigned char>(raw[i + 3]) & 0xC0U) == 0x80U) {
+                    if (out.size() + 4 > maxChars) break;
                     out.push_back(raw[i]);
                     out.push_back(raw[i + 1]);
                     out.push_back(raw[i + 2]);
@@ -284,11 +284,107 @@ namespace Network {
                     ++i;
                 }
             }
-
-            while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
-                out.pop_back();
-            }
             return out;
+        }
+
+        bool isHorizontalRuleLine(std::string_view trimmed) noexcept {
+            if (trimmed.size() < 3) return false;
+            char marker = trimmed.front();
+            if (marker != '-' && marker != '*' && marker != '_') return false;
+            size_t count = 0;
+            for (char c : trimmed) {
+                if (c == ' ') continue;
+                if (c != marker) return false;
+                ++count;
+            }
+            return count >= 3;
+        }
+
+        std::string stripInlineMarkdown(std::string_view line) {
+            std::string step1;
+            step1.reserve(line.size());
+
+            // 1. Links [texto](url) e imagens ![alt](url) -> texto / alt; remove backticks
+            size_t i = 0;
+            while (i < line.size()) {
+                if (line[i] == '\\' && i + 1 < line.size()) {
+                    char nextC = line[i + 1];
+                    if (nextC == '*' || nextC == '_' || nextC == '`' || nextC == '[' || nextC == ']' || nextC == '#') {
+                        step1.push_back(nextC);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if (line[i] == '`') {
+                    ++i;
+                    continue;
+                }
+                bool isImage = (line[i] == '!' && i + 1 < line.size() && line[i + 1] == '[');
+                if (isImage || line[i] == '[') {
+                    size_t labelStart = isImage ? (i + 2) : (i + 1);
+                    size_t closeBracket = line.find(']', labelStart);
+                    if (closeBracket != std::string_view::npos &&
+                        closeBracket + 1 < line.size() &&
+                        line[closeBracket + 1] == '(') {
+                        size_t closeParen = line.find(')', closeBracket + 2);
+                        if (closeParen != std::string_view::npos) {
+                            step1.append(line.substr(labelStart, closeBracket - labelStart));
+                            i = closeParen + 1;
+                            continue;
+                        }
+                    }
+                }
+                step1.push_back(line[i]);
+                ++i;
+            }
+
+            // 2. Negrito (** / __) e itálico (* / _), preservando snake_case
+            std::string step2;
+            step2.reserve(step1.size());
+            i = 0;
+            while (i < step1.size()) {
+                char c = step1[i];
+                if (c == '*' || c == '_') {
+                    if (i + 1 < step1.size() && step1[i + 1] == c) {
+                        size_t closePos = step1.find(std::string(2, c), i + 2);
+                        if (closePos != std::string::npos) {
+                            step2.append(stripInlineMarkdown(std::string_view(step1).substr(i + 2, closePos - (i + 2))));
+                            i = closePos + 2;
+                            continue;
+                        }
+                        i += 2;
+                        continue;
+                    }
+
+                    bool prevWord = (!step2.empty() && isWordCharAscii(static_cast<unsigned char>(step2.back())));
+                    if (!prevWord) {
+                        size_t closePos = i + 1;
+                        while (closePos < step1.size()) {
+                            if (step1[closePos] == c) {
+                                bool nextWord = (closePos + 1 < step1.size() &&
+                                                 isWordCharAscii(static_cast<unsigned char>(step1[closePos + 1])));
+                                if (!nextWord) {
+                                    break;
+                                }
+                            }
+                            ++closePos;
+                        }
+                        if (closePos < step1.size() && closePos > i + 1) {
+                            step2.append(std::string_view(step1).substr(i + 1, closePos - (i + 1)));
+                            i = closePos + 1;
+                            continue;
+                        }
+                    }
+                }
+                step2.push_back(c);
+                ++i;
+            }
+
+            return step2;
+        }
+
+        std::string sanitizeReleaseNotes(std::string_view raw) {
+            return Updater::formatReleaseNotes(raw, 4096);
         }
 
         struct ParsedAsset {
@@ -410,6 +506,7 @@ namespace Network {
         }
 
         void configureCurlCommon(CURL* curl, const std::string& userAgent, UpdaterCurlContext* ctx) {
+            applyReusableCurlDefaults(curl);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent.c_str());
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
@@ -618,6 +715,7 @@ namespace Network {
     }
 
     void Updater::downloadWorker(ReleaseInfo release) {
+        Core::AutoSleepGuard sleepGuard;
         auto finishGuard = Core::makeScopeGuard([this]() {
             m_isBusy.store(false, std::memory_order_relaxed);
         });
@@ -839,6 +937,93 @@ namespace Network {
                      !info.tagName.empty() &&
                      !info.downloadUrl.empty();
         return info;
+    }
+
+    std::string Updater::formatReleaseNotes(std::string_view raw, size_t maxChars) {
+        if (raw.empty() || maxChars == 0) return "";
+        std::string filtered = filterValidUtf8Text(raw, maxChars * 2);
+
+        std::string out;
+        out.reserve(std::min<size_t>(filtered.size(), maxChars));
+
+        bool pendingBlank = false;
+        size_t pos = 0;
+        while (pos < filtered.size() && out.size() < maxChars) {
+            size_t nl = filtered.find('\n', pos);
+            std::string_view rawLine = (nl == std::string_view::npos)
+                ? std::string_view(filtered).substr(pos)
+                : std::string_view(filtered).substr(pos, nl - pos);
+            pos = (nl == std::string_view::npos) ? filtered.size() : (nl + 1);
+
+            std::string_view trimmed = trimSpaces(rawLine);
+            if (trimmed.empty()) {
+                if (!out.empty()) {
+                    pendingBlank = true;
+                }
+                continue;
+            }
+
+            if (isHorizontalRuleLine(trimmed)) {
+                if (!out.empty()) {
+                    pendingBlank = true;
+                }
+                continue;
+            }
+
+            std::string formattedLine;
+            // Remove cabeçalhos Markdown (#, ##, ###) mantendo título limpo
+            if (trimmed.front() == '#') {
+                size_t hashes = 0;
+                while (hashes < trimmed.size() && trimmed[hashes] == '#') {
+                    ++hashes;
+                }
+                if (hashes < trimmed.size() && trimmed[hashes] == ' ') {
+                    std::string_view heading = trimSpaces(trimmed.substr(hashes));
+                    while (!heading.empty() && heading.back() == '#') {
+                        heading.remove_suffix(1);
+                    }
+                    formattedLine = stripInlineMarkdown(trimSpaces(heading));
+                } else {
+                    formattedLine = stripInlineMarkdown(trimmed);
+                }
+            } else if (trimmed.size() >= 2 &&
+                       (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
+                       trimmed[1] == ' ') {
+                formattedLine = "\xE2\x80\xA2 " + stripInlineMarkdown(trimSpaces(trimmed.substr(2)));
+            } else if (trimmed.front() == '>') {
+                std::string_view quote = trimSpaces(trimmed.substr(1));
+                formattedLine = stripInlineMarkdown(quote);
+            } else {
+                formattedLine = stripInlineMarkdown(trimmed);
+            }
+
+            if (formattedLine.empty()) {
+                continue;
+            }
+
+            if (!out.empty()) {
+                size_t sepLen = pendingBlank ? 2U : 1U;
+                if (out.size() + sepLen >= maxChars) break;
+                out.append(sepLen, '\n');
+            }
+            pendingBlank = false;
+            size_t avail = maxChars - out.size();
+            if (formattedLine.size() > avail) {
+                // Evita cortar caractere UTF-8 ao meio no limite
+                size_t cut = avail;
+                while (cut > 0 && (static_cast<unsigned char>(formattedLine[cut]) & 0xC0U) == 0x80U) {
+                    --cut;
+                }
+                out.append(formattedLine.data(), cut);
+                break;
+            }
+            out.append(formattedLine);
+        }
+
+        while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+            out.pop_back();
+        }
+        return out;
     }
 
     bool Updater::validateNroFile(const std::string& filePath, uint64_t expectedSize, std::string& outError) {

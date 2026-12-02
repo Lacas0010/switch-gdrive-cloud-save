@@ -5,6 +5,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <functional>
 #include <cstdint>
 
 namespace UI {
@@ -30,6 +31,13 @@ namespace UI {
         static uint32_t decodeUtf8(const char*& ptr, const char* end) noexcept;
         const CachedGlyph* getGlyph(uint32_t codepoint, int pixelHeight);
         int measureTextWidth(std::string_view text, int pixelHeight);
+
+        static std::vector<std::string> wrapText(
+            std::string_view text,
+            int maxWidth,
+            const std::function<int(std::string_view)>& measureFn
+        );
+        std::vector<std::string> wrapText(std::string_view text, int pixelHeight, int maxWidth);
 
     private:
 #ifdef __SWITCH__

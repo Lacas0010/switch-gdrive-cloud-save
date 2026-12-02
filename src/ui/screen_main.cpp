@@ -85,6 +85,7 @@ namespace UI {
         for (size_t i = 0; i < warmCount; ++i) {
             m_textures.getGameMetadata(m_detectedGames[i].titleId);
         }
+        ++m_dataRevision;
 
         ensureFocusConsistent();
     }
@@ -243,7 +244,22 @@ namespace UI {
         return MainTouchAction::NONE;
     }
 
-    void ScreenMain::renderHeader() {
+    uint64_t ScreenMain::getStaticStateKey() const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        bool configured = m_client.isConfigured();
+        h = fnv1aMix(h, static_cast<uint64_t>(m_selectedCard));
+        h = fnv1aMix(h, configured ? 1ULL : 0ULL);
+        h = fnv1aMix(h, m_dataRevision);
+        h = fnv1aMixStr(h, m_profileLabel);
+        h = fnv1aMixStr(h, m_client.getFolderName());
+        h = fnv1aMix(h, static_cast<uint64_t>(m_detectedGames.size()));
+        h = fnv1aMix(h, static_cast<uint64_t>(m_lastBackupTime));
+        u8 activeFlash = (m_pressFlash.framesLeft > 0) ? m_pressFlash.alphaFor(m_pressFlash.targetId) : 0;
+        h = fnv1aMix(h, (static_cast<uint64_t>(m_pressFlash.targetId) << 8) | static_cast<uint64_t>(activeFlash));
+        return h;
+    }
+
+    void ScreenMain::renderHeader(bool drawDynamicDot) {
         int dispW = static_cast<int>(m_display.getWidth());
         int headerH = m_display.s(64);
         int marginX = m_display.s(30);
@@ -273,7 +289,9 @@ namespace UI {
         int textX = rightEdge - statusW;
         int dotX = textX - m_display.s(14) - dotR;
 
-        m_display.drawPulsingStatusDot(dotX, m_display.s(32), dotR, connected);
+        if (drawDynamicDot) {
+            m_display.drawPulsingStatusDot(dotX, m_display.s(32), dotR, connected);
+        }
         m_display.drawText(textX, m_display.s(22), statusLbl, statusH, txtCol);
 
         // Divisor sutil 1px
@@ -582,7 +600,7 @@ namespace UI {
         }
     }
 
-    void ScreenMain::renderRightBento() {
+    void ScreenMain::renderRightBentoStatic() {
         bool configured = m_client.isConfigured();
         BentoLayout layout = computeBentoLayout(configured);
 
@@ -648,15 +666,6 @@ namespace UI {
         );
 
         renderShowcaseCard(layout.manageCard, configured, m_selectedCard == 2);
-
-        // Cursor deslizante interpolado sobre o card focado
-        Rect targetRect = layout.backupCard;
-        if (m_selectedCard == 1) targetRect = layout.restoreCard;
-        else if (m_selectedCard == 2) targetRect = layout.manageCard;
-        else if (m_selectedCard == 3 && layout.hasLinkBanner) targetRect = layout.linkBanner;
-
-        Rect focusRect = m_focusLerp.update(targetRect);
-        m_display.drawFocusBorder(focusRect.x, focusRect.y, focusRect.w, focusRect.h, m_display.s(10));
     }
 
     void ScreenMain::renderFooter() {
@@ -671,14 +680,42 @@ namespace UI {
         m_display.renderFooterBar(kPrompts, m_footerHitCount, m_footerHits.data(), m_footerHits.size());
     }
 
-    void ScreenMain::render() {
+    void ScreenMain::renderStatic() {
         ensureFocusConsistent();
         m_display.drawRect(0, 0, static_cast<int>(m_display.getWidth()), static_cast<int>(m_display.getHeight()), Colors::CANVAS_BG);
-        renderHeader();
+        renderHeader(false);
         renderLeftStatus();
-        renderRightBento();
+        renderRightBentoStatic();
         renderFooter();
+    }
+
+    void ScreenMain::renderDynamic() {
+        ensureFocusConsistent();
+        bool connected = m_client.isConfigured();
+        int dispW = static_cast<int>(m_display.getWidth());
+        std::string_view statusLbl = connected ? "Conectado" : "Desconectado";
+        int statusH = m_display.s(17);
+        int statusW = m_display.getFont().measureTextWidth(statusLbl, statusH);
+        int dotR = m_display.s(5);
+        int rightEdge = dispW - m_display.s(36);
+        int textX = rightEdge - statusW;
+        int dotX = textX - m_display.s(14) - dotR;
+        m_display.drawPulsingStatusDot(dotX, m_display.s(32), dotR, connected);
+
+        BentoLayout layout = computeBentoLayout(connected);
+        Rect targetRect = layout.backupCard;
+        if (m_selectedCard == 1) targetRect = layout.restoreCard;
+        else if (m_selectedCard == 2) targetRect = layout.manageCard;
+        else if (m_selectedCard == 3 && layout.hasLinkBanner) targetRect = layout.linkBanner;
+
+        Rect focusRect = m_focusLerp.update(targetRect);
+        m_display.drawFocusBorder(focusRect.x, focusRect.y, focusRect.w, focusRect.h, m_display.s(10));
         m_pressFlash.tick();
+    }
+
+    void ScreenMain::render() {
+        renderStatic();
+        renderDynamic();
     }
 
 } // namespace UI

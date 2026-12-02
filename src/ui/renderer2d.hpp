@@ -21,6 +21,20 @@ namespace UI {
         return (color & 0x00FFFFFFU) | (static_cast<u32>(alpha) << 24);
     }
 
+    [[nodiscard]] inline constexpr uint64_t fnv1aMix(uint64_t hash, uint64_t value) noexcept {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+        return hash;
+    }
+
+    [[nodiscard]] inline uint64_t fnv1aMixStr(uint64_t hash, std::string_view sv) noexcept {
+        hash = fnv1aMix(hash, static_cast<uint64_t>(sv.size()));
+        for (unsigned char c : sv) {
+            hash = fnv1aMix(hash, static_cast<uint64_t>(c));
+        }
+        return hash;
+    }
+
     namespace Colors {
         // Paleta Horizon OS Dark Nativo
         constexpr u32 CANVAS_BG       = RGBA(0x2D, 0x2D, 0x2D);
@@ -188,7 +202,15 @@ namespace UI {
               m_frameCounter(0),
               m_hasClip(false),
               m_clipRect{},
-              m_clipRadius(0) {}
+              m_clipRadius(0),
+              m_staticCacheEnabled(true),
+              m_staticDirty(true),
+              m_staticKey(0),
+              m_capturingStatic(false),
+              m_savedFramebuffer(nullptr),
+              m_savedStride(0),
+              m_staticCacheHits(0),
+              m_staticCacheMisses(0) {}
 
         ~Display() {
             cleanup();
@@ -220,15 +242,35 @@ namespace UI {
             m_width = 1280;
             m_height = 720;
             m_stride = 1280;
-            m_mockBuffer.resize(static_cast<size_t>(m_width * m_height));
+            m_mockBuffer.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
             m_initialized = true;
 #endif
+            m_staticCache.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
+            m_staticDirty = true;
             m_font.init();
             return m_initialized;
         }
 
+#ifndef __SWITCH__
+        const std::vector<u32>& getMockBuffer() const noexcept { return m_mockBuffer; }
+        void setResolution(u32 width, u32 height) {
+            if (width == 0 || height == 0) return;
+            m_width = width;
+            m_height = height;
+            m_stride = width;
+            m_isDocked = (height >= 1080U);
+            m_mockBuffer.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
+            m_staticCache.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
+            m_staticDirty = true;
+            if (m_framebuffer) {
+                m_framebuffer = m_mockBuffer.data();
+            }
+        }
+#endif
+
         void cleanup() {
             m_font.close();
+            m_staticCache.clear();
 #ifdef __SWITCH__
             if (m_initialized) {
                 framebufferClose(&m_fb);
@@ -254,6 +296,8 @@ namespace UI {
                     framebufferMakeLinear(&m_fb);
                     m_initialized = true;
                 }
+                m_staticCache.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
+                m_staticDirty = true;
             }
 #endif
         }
@@ -292,6 +336,57 @@ namespace UI {
             m_hasClip = false;
             m_clipRect = Rect{};
             m_clipRadius = 0;
+        }
+
+        void markStaticDirty() noexcept { m_staticDirty = true; }
+        void setStaticCacheEnabled(bool enabled) noexcept {
+            if (m_staticCacheEnabled != enabled) {
+                m_staticCacheEnabled = enabled;
+                m_staticDirty = true;
+            }
+        }
+        bool isStaticCacheEnabled() const noexcept { return m_staticCacheEnabled; }
+        u64 getStaticCacheHits() const noexcept { return m_staticCacheHits; }
+        u64 getStaticCacheMisses() const noexcept { return m_staticCacheMisses; }
+        void resetStaticCacheStats() noexcept {
+            m_staticCacheHits = 0;
+            m_staticCacheMisses = 0;
+        }
+
+        bool beginStaticLayer(uint64_t stateKey) noexcept {
+            if (!m_framebuffer || !m_staticCacheEnabled) {
+                return true;
+            }
+            size_t needed = static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+            if (m_staticCache.size() != needed) {
+                return true;
+            }
+            if (!m_staticDirty && m_staticKey == stateKey) {
+                blitStaticCacheToFramebuffer();
+                ++m_staticCacheHits;
+                return false;
+            }
+
+            m_savedFramebuffer = m_framebuffer;
+            m_savedStride = m_stride;
+            m_framebuffer = m_staticCache.data();
+            m_stride = m_width;
+            m_capturingStatic = true;
+            ++m_staticCacheMisses;
+            return true;
+        }
+
+        void endStaticLayer(uint64_t stateKey) noexcept {
+            if (!m_capturingStatic) return;
+            clearClip();
+            m_framebuffer = m_savedFramebuffer;
+            m_stride = m_savedStride;
+            m_savedFramebuffer = nullptr;
+            m_savedStride = 0;
+            m_capturingStatic = false;
+            m_staticDirty = false;
+            m_staticKey = stateKey;
+            blitStaticCacheToFramebuffer();
         }
 
         void startFrame() {
@@ -932,6 +1027,22 @@ namespace UI {
         }
 
     private:
+        void blitStaticCacheToFramebuffer() noexcept {
+            if (!m_framebuffer || m_staticCache.empty()) return;
+            if (m_stride == m_width) {
+                std::memcpy(m_framebuffer, m_staticCache.data(), m_staticCache.size() * sizeof(u32));
+            } else {
+                size_t rowBytes = static_cast<size_t>(m_width) * sizeof(u32);
+                for (u32 y = 0; y < m_height; ++y) {
+                    std::memcpy(
+                        m_framebuffer + static_cast<size_t>(y) * m_stride,
+                        m_staticCache.data() + static_cast<size_t>(y) * m_width,
+                        rowBytes
+                    );
+                }
+            }
+        }
+
         void drawCorner(int cx, int cy, int r, int mask, u32 color) {
             int r2 = r * r;
             for (int dy = -r; dy <= 0; ++dy) {
@@ -977,6 +1088,15 @@ namespace UI {
         bool m_hasClip;
         Rect m_clipRect;
         int m_clipRadius;
+        std::vector<u32> m_staticCache;
+        bool m_staticCacheEnabled;
+        bool m_staticDirty;
+        uint64_t m_staticKey;
+        bool m_capturingStatic;
+        u32* m_savedFramebuffer;
+        u32 m_savedStride;
+        u64 m_staticCacheHits;
+        u64 m_staticCacheMisses;
         FontRenderer m_font;
     };
 

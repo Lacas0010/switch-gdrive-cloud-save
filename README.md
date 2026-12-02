@@ -3,7 +3,7 @@
 Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switch no Google Drive.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.2.2-34A853?style=flat-square" alt="Versão v0.2.2" />
+  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.3.0-34A853?style=flat-square" alt="Versão v0.3.0" />
   <img src="https://img.shields.io/badge/Plataforma-Nintendo%20Switch-E60012?style=flat-square" alt="Nintendo Switch" />
   <img src="https://img.shields.io/badge/CFW-Atmosph%C3%A8re%201.7%2B-00D2FF?style=flat-square" alt="Atmosphere" />
   <img src="https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0-blue?style=flat-square" alt="Licença GPL-3.0" />
@@ -17,13 +17,14 @@ Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switc
 
 ## Funcionalidades
 
-- **Backup Completo e Seletivo:** Compactação em blocos de 32 KB e sincronização de saves em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis versionados por timestamp e CRC32).
-- **Restauração Transacional com Rollback:** Valida a integridade do arquivo antes da extração. Cria um backup preventivo no cartão SD antes de sobrescrever a partição `save:/` e reverte os arquivos originais automaticamente caso ocorra falha de descompressão ou erro de commit do Horizon OS.
-- **Trava de Sanidade RTC (`MIN_SANE_RTC_TIMESTAMP`):** Previne sobrescritas indevidas bloqueando restaurações automáticas caso o relógio do console esteja descalibrado (< 2025).
-- **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628), sem necessidade de inserir senhas diretamente no console.
-- **Tratamento de Lixeira:** Detecta saves movidos para a lixeira do Google Drive e executa restauração automática via API (`PATCH {"trashed": false}`), prevenindo duplicatas.
-- **Interface Gráfica Horizon OS:** Renderização vetorial fluida a 60 FPS com suporte dinâmico a 1280x720 (Modo Portátil) e 1920x1080 (Modo Dock), com extração de ícones oficiais dos títulos via serviço `ns:app`.
-- **Execução Assíncrona Não-Bloqueante:** Processamento de I/O e transferências em thread dedicada, com suporte a cancelamento imediato a qualquer momento pelo botão `(B)`.
+- **Backup Completo e Seletivo (Sync Inteligente):** Compactação em streaming e sincronização em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis), com `appProperties` no Drive, cálculo determinístico de CRC32 de diretório para pular saves inalterados, detecção de **Conflito divergente** com confirmação explícita e rotação automática de snapshots (`max_snapshots`).
+- **Restauração Transacional, SpaceGuard e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido e verificação preventiva de espaço livre no cartão SD/NAND (`SpaceGuard`) antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
+- **Blindagem de Hardware & Trava RTC:** Bloqueio RAII contra auto-sleep do console (`AutoSleepGuard`) durante transferências e atualizações, aliado à trava temporal `MIN_SANE_RTC_TIMESTAMP` (< 2025) contra sobrescritas com relógio descalibrado.
+- **Rede Otimizada (`CURLSH` + Upload Retomável):** Pool compartilhado DNS/SSL com TCP keep-alive e handles persistentes `CURL*`, além de protocolo `uploadType=resumable` em blocos de 2 MB para saves >= 5 MB com retentativas e recuperação `308`/`503`.
+- **Auto-Updater Nativo (GitHub Releases):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, validação binária `NRO0`, substituição atômica e recarga via `envSetNextLoad`.
+- **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628) e recuperação automática de pastas/arquivos na lixeira (`PATCH {"trashed": false}`).
+- **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem assets externos/RomFS, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
+- **Execução Assíncrona Não-Bloqueante:** Processamento de I/O e transferências em threads dedicadas, com suporte a cancelamento imediato a qualquer momento pelo botão `(B)`.
 
 ---
 
@@ -48,6 +49,7 @@ sdmc:/
  └── config/
       └── gdrive-sync/
            ├── config.json              # Credenciais OAuth e configurações locais
+           ├── sync_manifest.json       # Manifesto local CRC32 (gerado automaticamente)
            └── cacert.pem               # Certificados de autoridade CA para validação TLS
 ```
 
@@ -83,7 +85,8 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
   "folder_name": "Switch Saves",
   "folder_id": "",
   "access_token": "",
-  "refresh_token": ""
+  "refresh_token": "",
+  "max_snapshots": 5
 }
 ```
 
@@ -178,7 +181,11 @@ O arquivo compilado estará disponível em `gui/gdrive-sync.nro`.
 # Instala as dependências Python para os testes de integração
 pip install -r tests/requirements-test.txt
 
-# Executa todos os testes unitários (C++/Catch2) e testes de integração (Pytest)
+# Executa o Quality Gate completo (C++20 -Werror, Catch2 unit + pixel equivalence e Pytest Mock Drive v3):
+# Windows / Linux / macOS:
+python tests/run_tests.py
+
+# Linux / macOS (atalho):
 ./tests/run_tests.sh
 ```
 
