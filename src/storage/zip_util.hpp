@@ -48,11 +48,39 @@ namespace Storage {
             uint64_t& outFileCount
         );
 
+        // Calcula SHA-256 e CRC32 de um diretório em passe único de streaming (buffer 64 KB)
+        static bool calculateDirectoryDigest(
+            std::string_view dirPath,
+            std::string& outSha256Hex,
+            u32& outCrc,
+            uint64_t& outTotalBytes,
+            uint64_t& outFileCount,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
+
         // Calcula CRC32 determinístico de um diretório em streaming (buffer 64 KB, caminhos ordenados)
         static bool calculateDirectoryCrc32(
             std::string_view dirPath,
             u32& outCrc,
             uint64_t& outTotalBytes,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
+
+        // Calcula SHA-256 determinístico do conteúdo real de um diretório (independente de timestamps/ZIP)
+        static bool calculateDirectorySha256(
+            std::string_view dirPath,
+            std::string& outSha256Hex,
+            uint64_t& outTotalBytes,
+            uint64_t& outFileCount,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
+
+        // Valida cabeçalhos PKZIP, streams Deflate/Store, CRCs e conteúdo não-vazio sem extrair para disco
+        static bool verifyZipIntegrity(
+            std::string_view zipPath,
+            uint64_t* outUncompressedBytes = nullptr,
+            uint64_t* outFileCount = nullptr,
+            std::string* outError = nullptr,
             const std::atomic<bool>* cancelToken = nullptr
         );
 

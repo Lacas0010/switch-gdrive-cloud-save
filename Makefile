@@ -74,6 +74,8 @@ dist: all
 	@cp gui/gdrive-sync.nro dist/switch/gdrive-sync/gdrive-sync.nro
 	@mkdir -p dist/config/gdrive-sync/temp
 	@cp $(TOPDIR)/config.example.json dist/config/gdrive-sync/config.example.json
+	@if [ -f "$(TOPDIR)/custom_titles.json" ]; then cp $(TOPDIR)/custom_titles.json dist/config/gdrive-sync/custom_titles.json; fi
+	@if [ -f "$(TOPDIR)/data/titledb_cache.json" ]; then cp $(TOPDIR)/data/titledb_cache.json dist/config/gdrive-sync/titledb_cache.json; fi
 	@echo "=========================================================="
 	@echo " Pacote gerado com sucesso em ./dist/ :"
 	@echo "   - dist/switch/gdrive-sync/gdrive-sync.nro (App Manual 100% Sob Demanda)"

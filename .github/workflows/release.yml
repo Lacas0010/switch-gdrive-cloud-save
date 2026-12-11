@@ -65,8 +65,10 @@ jobs:
           # 1. Copia o binário NRO
           cp gui/gdrive-sync.nro "${DIST_DIR}/switch/gdrive-sync/gdrive-sync.nro"
 
-          # 2. Copia o modelo de configuração
+          # 2. Copia o modelo de configuração e base de nomes de títulos
           cp config.example.json "${DIST_DIR}/config/gdrive-sync/config.example.json"
+          if [ -f "custom_titles.json" ]; then cp custom_titles.json "${DIST_DIR}/config/gdrive-sync/custom_titles.json"; fi
+          if [ -f "data/titledb_cache.json" ]; then cp data/titledb_cache.json "${DIST_DIR}/config/gdrive-sync/titledb_cache.json"; fi
 
           # 3. Baixa os certificados CA públicos da Mozilla para TLS/HTTPS
           curl -sL https://curl.se/ca/cacert.pem -o "${DIST_DIR}/config/gdrive-sync/cacert.pem"

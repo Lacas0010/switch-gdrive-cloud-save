@@ -4,6 +4,19 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Deduplicação por SHA-256 & Trava Anti-Save Corrompido (`Storage::Sha256`, `Core::evaluateUploadGuard`, `ZipUtil::verifyZipIntegrity`):** Cálculo determinístico de hash SHA-256 sobre o conteúdo real dos arquivos de save (independente de timestamps do `.zip`), pulo automático de saves idênticos via `appProperties.sha256` / `manifest.json`, validação pré-upload de integridade PKZIP e bloqueio de uploads com queda brusca de tamanho (`> 30%`, configurável via `max_size_drop_percent` / `GDRIVE_SYNC_MAX_SIZE_DROP_PERCENT` e sobreponível via `--force` / `GDRIVE_SYNC_FORCE=1`).
+- **Rotação Inteligente de Histórico (`Core::evaluateRetentionPolicy`):** Política por `Title ID` mantendo os `5` snapshots mais recentes (`max_snapshots`) + `1` snapshot semanal ISO-8601 distinto por até `8` semanas (`max_weekly_snapshots`), envio seguro de excedentes para a lixeira (`PATCH {"trashed": true}`), paginação completa via `nextPageToken`, proteção contra remoção do último backup ou após falha de upload e modo de simulação `--dry-run` (`GDRIVE_SYNC_DRY_RUN=1`).
+- **Resolução de Nomes de Jogos nos Logs (`Utils::TitleResolver`):** Tradução padronizada para `Nome do Jogo [TITLE_ID]` (com fallback seguro `Título Desconhecido [TITLE_ID]`), arquivo de overrides `custom_titles.json` com prioridade máxima (incluindo entradas de exemplo para *Pokémon Legends: Z-A* e *Pokémon Pokopia*) e cache local enxuto `titledb_cache.json` com atualização remota opcional em streaming e fallback offline silencioso.
+- **Cobertura Automatizada Ampliada:** Novos testes unitários Catch2 e testes de integração HTTP/E2E cobrindo deduplicação SHA-256, retenção semanal + paginação, resolução de Title IDs, otimizações de streaming e validação sintática dos workflows do GitHub Actions.
+
+### Changed
+- **Otimização de Memória & Streaming (Nintendo Switch / Applet Mode):** Upload multipart `< 5 MB` em streaming direto de `FILE*` via `CURLOPT_READFUNCTION` (eliminando picos transitórios de ~10 MB), parser JSON incremental byte-a-byte (`TitleDbStreamParser`) descartando metadados pesados de `titledb` on-the-fly, e cálculo simultâneo de SHA-256 + CRC32 (`ZipUtil::calculateDirectoryDigest`) + `ZipUtil::zipDirectory` em passe único de Deflate sem pré-leitura.
+- **API do Google Drive Enxuta & Cache de Sessão:** Cache de expiração do access token OAuth (`expires_in` com margem de 120s e invalidação automática em HTTP 401), cache de IDs de pastas em sessão, `?fields=id` / `&fields=id` nas operações de criação/atualização/lixeira e `DriveClient::urlEncode` em C++ puro sem alocar handles `CURL*`.
+- **Build Release & Higiene de I/O:** `gui/Makefile` simplificado com regra implícita `%.o: %.cpp`, flags de release `-O2 -Wall -Wextra -ffunction-sections -fdata-sections` e `-Wl,--gc-sections,-s` (`DEBUG=1` opt-in para `-g`), escrita atômica em `SaveManager::saveTimestamps()` e sanitização de caracteres de controle nos logs (`sync.log` / `restore.log`).
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

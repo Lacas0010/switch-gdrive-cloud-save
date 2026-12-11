@@ -6,7 +6,9 @@
 #include "storage/save_manager.hpp"
 #include "ui/ui_manager.hpp"
 #include "utils/log.hpp"
+#include "utils/title_resolver.hpp"
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifdef __SWITCH__
@@ -19,6 +21,7 @@ int main(int argc, char* argv[]) {
 
     // Inicializa subsistemas básicos com RAII estrito e limpa artefatos órfãos do updater
     Utils::Logger::init();
+    Utils::TitleResolver::instance();
     Utils::Logger::log("MAIN", "Iniciando Google Drive Cloud Save Suite (gdrive-sync)");
     Network::Updater::cleanupOrphanArtifacts(selfNroPath);
 
@@ -54,8 +57,33 @@ int main(int argc, char* argv[]) {
         // Instanciação das camadas arquiteturais
         Core::StateMachine stateMachine;
         Network::DriveClient driveClient;
+        bool cliForce = false;
+        bool cliDryRun = false;
+        for (int i = 1; i < argc; ++i) {
+            if (argv && argv[i]) {
+                if (std::strcmp(argv[i], "--force") == 0) {
+                    cliForce = true;
+                } else if (std::strcmp(argv[i], "--dry-run") == 0) {
+                    cliDryRun = true;
+                }
+            }
+        }
+        if (cliForce) {
+            driveClient.setForceUploadEnabled(true);
+            Utils::Logger::log("MAIN", "Modo --force habilitado: trava de queda de tamanho ignorada mediante confirmação.");
+        }
+        if (cliDryRun) {
+            driveClient.setDryRunEnabled(true);
+            Utils::Logger::log("MAIN", "Modo --dry-run habilitado: nenhuma remoção será executada na política de retenção.");
+        }
         Storage::SaveManager saveManager;
         Core::SyncEngine syncEngine(driveClient, saveManager, stateMachine);
+        if (cliForce || driveClient.isForceUploadEnabled()) {
+            syncEngine.setForceUpload(true);
+        }
+        if (cliDryRun || driveClient.isDryRunEnabled()) {
+            syncEngine.setDryRun(true);
+        }
         Network::Updater updater(selfNroPath);
         UI::UIManager uiManager(stateMachine, syncEngine, driveClient, saveManager, updater);
 

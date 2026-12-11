@@ -28,12 +28,17 @@ namespace Core {
         ~SyncEngine();
 
         // Operações em segundo plano (não bloqueiam o loop da UI)
-        bool startFullBackup();
+        bool startFullBackup(bool force = false);
         bool startFullRestore();
-        bool startSingleBackup(u64 titleId, const std::string& displayName = "");
+        bool startSingleBackup(u64 titleId, const std::string& displayName = "", bool force = false);
         bool startSingleRestore(const Network::DriveFileInfo& driveFile, const std::string& displayName = "");
         bool startTestConnection();
         void requestCancel();
+
+        void setForceUpload(bool force) noexcept { m_forceUpload = force; }
+        bool isForceUpload() const noexcept { return m_forceUpload; }
+        void setDryRun(bool dryRun) noexcept { m_dryRun = dryRun; }
+        bool isDryRun() const noexcept { return m_dryRun; }
 
         // Checagem de status assíncrono para o loop da UI (60 FPS contínuos)
         bool isRunning() const noexcept { return m_isRunning.load(std::memory_order_relaxed); }
@@ -58,7 +63,8 @@ namespace Core {
             u64 titleId,
             std::string_view uidStr,
             std::string_view rootFileId,
-            std::string_view newSnapId
+            std::string_view newSnapId,
+            bool uploadSucceeded = true
         );
 
         Network::DriveClient& m_client;
@@ -80,6 +86,9 @@ namespace Core {
         u64 m_targetTitleId = 0;
         std::string m_targetDisplayName;
         Network::DriveFileInfo m_targetDriveFile;
+        bool m_forceUpload = false;
+        bool m_opForceUpload = false;
+        bool m_dryRun = false;
 
         AccountUid m_activeUid;
     };

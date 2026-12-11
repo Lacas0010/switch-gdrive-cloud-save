@@ -1,6 +1,7 @@
 #include "drive_client.hpp"
 #include "curl_session.hpp"
 #include "resumable_upload.hpp"
+#include "../storage/sha256.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
 #include <algorithm>
@@ -76,6 +77,59 @@ namespace Network {
             return total;
         }
 
+        struct MultipartStreamReader {
+            std::string prefix;
+            FILE* file = nullptr;
+            uint64_t fileRemaining = 0;
+            std::string suffix;
+            size_t prefixOffset = 0;
+            size_t suffixOffset = 0;
+            const std::atomic<bool>* cancelToken = nullptr;
+            bool readError = false;
+
+            static size_t readCallback(char* dest, size_t size, size_t nmemb, void* userp) {
+                auto* self = static_cast<MultipartStreamReader*>(userp);
+                if (!self) return 0;
+                if (self->cancelToken && self->cancelToken->load(std::memory_order_relaxed)) {
+                    return CURL_READFUNC_ABORT;
+                }
+                const size_t cap = size * nmemb;
+                if (cap == 0) return 0;
+
+                size_t copied = 0;
+                if (self->prefixOffset < self->prefix.size()) {
+                    const size_t avail = self->prefix.size() - self->prefixOffset;
+                    const size_t take = std::min(cap, avail);
+                    std::memcpy(dest, self->prefix.data() + self->prefixOffset, take);
+                    self->prefixOffset += take;
+                    copied += take;
+                }
+
+                if (copied < cap && self->fileRemaining > 0 && self->file) {
+                    const size_t want = static_cast<size_t>(
+                        std::min<uint64_t>(static_cast<uint64_t>(cap - copied), self->fileRemaining)
+                    );
+                    const size_t n = std::fread(dest + copied, 1, want, self->file);
+                    if (n == 0) {
+                        self->readError = true;
+                        return CURL_READFUNC_ABORT;
+                    }
+                    self->fileRemaining -= static_cast<uint64_t>(n);
+                    copied += n;
+                }
+
+                if (copied < cap && self->suffixOffset < self->suffix.size()) {
+                    const size_t avail = self->suffix.size() - self->suffixOffset;
+                    const size_t take = std::min(cap - copied, avail);
+                    std::memcpy(dest + copied, self->suffix.data() + self->suffixOffset, take);
+                    self->suffixOffset += take;
+                    copied += take;
+                }
+
+                return copied;
+            }
+        };
+
         static bool findNextJsonObjectSpan(
             std::string_view json,
             size_t searchStart,
@@ -145,12 +199,20 @@ namespace Network {
             return true;
         }
 
-        static std::string buildAppPropertiesJson(u32 crc32, uint64_t uncompressedSize) {
+        static std::string buildAppPropertiesJson(
+            u32 crc32,
+            uint64_t uncompressedSize,
+            std::string_view sha256Hex = ""
+        ) {
             char crcBuf[16];
             std::snprintf(crcBuf, sizeof(crcBuf), "%08X", static_cast<unsigned int>(crc32));
-            return "\"appProperties\": {\"crc32\": \"" + std::string(crcBuf) +
-                   "\", \"uncompressed_size\": \"" + std::to_string(uncompressedSize) +
-                   "\", \"source_device\": \"NintendoSwitch\"}";
+            std::string json = "\"appProperties\": {\"crc32\": \"" + std::string(crcBuf) +
+                               "\", \"uncompressed_size\": \"" + std::to_string(uncompressedSize) + "\"";
+            if (Storage::Sha256::isValidSha256Hex(sha256Hex)) {
+                json += ", \"sha256\": \"" + Storage::Sha256::normalizeHexLower(sha256Hex) + "\"";
+            }
+            json += ", \"source_device\": \"NintendoSwitch\"}";
+            return json;
         }
 
         class CurlResumableTransport final : public IResumableTransport {
@@ -298,6 +360,7 @@ namespace Network {
         curl_global_init(CURL_GLOBAL_DEFAULT);
         m_easyHandle.reset(curl_easy_init());
         loadConfig();
+        applyEnvironmentOverrides();
     }
 
     DriveClient::~DriveClient() {
@@ -321,15 +384,29 @@ namespace Network {
         return m_easyHandle.get();
     }
 
+    void DriveClient::invalidateSessionCaches() noexcept {
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
+    }
+
     std::string DriveClient::urlEncode(std::string_view value) {
-        Core::UniqueCurl curl(curl_easy_init());
-        if (!curl) return std::string(value);
-
-        char* encoded = curl_easy_escape(curl.get(), value.data(), static_cast<int>(value.size()));
-        if (!encoded) return std::string(value);
-
-        std::string result(encoded);
-        curl_free(encoded);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string result;
+        result.reserve(value.size() + value.size() / 4U);
+        for (unsigned char c : value) {
+            if ((c >= 'A' && c <= 'Z') ||
+                (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == '~') {
+                result.push_back(static_cast<char>(c));
+            } else {
+                result.push_back('%');
+                result.push_back(kHex[(c >> 4U) & 0x0FU]);
+                result.push_back(kHex[c & 0x0FU]);
+            }
+        }
         return result;
     }
 
@@ -353,6 +430,18 @@ namespace Network {
             if (end == std::string_view::npos) end = json.size();
             return std::string(json.substr(start, end - start));
         }
+    }
+
+    std::string DriveClient::extractNextPageToken(std::string_view json) {
+        size_t pos = json.find("\"nextPageToken\"");
+        if (pos == std::string_view::npos) return "";
+        size_t colon = json.find(':', pos + 15U);
+        if (colon == std::string_view::npos) return "";
+        size_t start = json.find_first_not_of(" \t\r\n", colon + 1U);
+        if (start == std::string_view::npos || json[start] != '"') return "";
+        size_t end = json.find('"', start + 1U);
+        if (end == std::string_view::npos) return "";
+        return std::string(json.substr(start + 1U, end - start - 1U));
     }
 
     bool DriveClient::loadConfig() {
@@ -387,7 +476,70 @@ namespace Network {
             }
         }
 
+        std::string dropPctStr = extractJsonString(content, "max_size_drop_percent");
+        if (!dropPctStr.empty()) {
+            char* endPtr = nullptr;
+            double parsedPct = std::strtod(dropPctStr.c_str(), &endPtr);
+            if (endPtr != dropPctStr.c_str()) {
+                if (parsedPct < 0.0) parsedPct = 0.0;
+                if (parsedPct > 100.0) parsedPct = 100.0;
+                m_maxSizeDropRatio = parsedPct / 100.0;
+            }
+        }
+
+        std::string forceStr = extractJsonString(content, "force_upload");
+        if (forceStr == "true" || forceStr == "1") {
+            m_forceUpload = true;
+        }
+
+        std::string maxWeeklyStr = extractJsonString(content, "max_weekly_snapshots");
+        if (!maxWeeklyStr.empty()) {
+            char* endPtr = nullptr;
+            long parsed = std::strtol(maxWeeklyStr.c_str(), &endPtr, 10);
+            if (endPtr != maxWeeklyStr.c_str()) {
+                m_maxWeeklySnapshots = (parsed < 0) ? 0 : static_cast<int>(parsed);
+            }
+        }
+
+        std::string dryStr = extractJsonString(content, "dry_run");
+        if (dryStr == "true" || dryStr == "1") {
+            m_dryRun = true;
+        }
+
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
         return true;
+    }
+
+    void DriveClient::applyEnvironmentOverrides() {
+        const char* dropEnv = std::getenv("GDRIVE_SYNC_MAX_SIZE_DROP_PERCENT");
+        if (dropEnv && dropEnv[0] != '\0') {
+            char* endPtr = nullptr;
+            double parsedPct = std::strtod(dropEnv, &endPtr);
+            if (endPtr != dropEnv) {
+                setMaxSizeDropRatio(parsedPct / 100.0);
+            }
+        }
+
+        const char* forceEnv = std::getenv("GDRIVE_SYNC_FORCE");
+        if (forceEnv && (std::strcmp(forceEnv, "1") == 0 || std::strcmp(forceEnv, "true") == 0)) {
+            m_forceUpload = true;
+        }
+
+        const char* weeklyEnv = std::getenv("GDRIVE_SYNC_MAX_WEEKLY_SNAPSHOTS");
+        if (weeklyEnv && weeklyEnv[0] != '\0') {
+            char* endPtr = nullptr;
+            long parsed = std::strtol(weeklyEnv, &endPtr, 10);
+            if (endPtr != weeklyEnv) {
+                setMaxWeeklySnapshots(static_cast<int>(parsed));
+            }
+        }
+
+        const char* dryEnv = std::getenv("GDRIVE_SYNC_DRY_RUN");
+        if (dryEnv && (std::strcmp(dryEnv, "1") == 0 || std::strcmp(dryEnv, "true") == 0)) {
+            m_dryRun = true;
+        }
     }
 
     bool DriveClient::saveConfig() {
@@ -398,6 +550,7 @@ namespace Network {
         auto fp = Core::openFile(m_configFilePath.c_str(), "w");
         if (!fp) return false;
 
+        int dropPct = static_cast<int>(m_maxSizeDropRatio * 100.0 + 0.5);
         std::fprintf(fp.get(), "{\n");
         std::fprintf(fp.get(), "  \"folder_name\": \"%s\",\n", m_folderName.c_str());
         std::fprintf(fp.get(), "  \"folder_id\": \"%s\",\n", m_folderId.c_str());
@@ -405,8 +558,13 @@ namespace Network {
         std::fprintf(fp.get(), "  \"client_secret\": \"%s\",\n", m_clientSecret.c_str());
         std::fprintf(fp.get(), "  \"access_token\": \"%s\",\n", m_accessToken.c_str());
         std::fprintf(fp.get(), "  \"refresh_token\": \"%s\",\n", m_refreshToken.c_str());
-        std::fprintf(fp.get(), "  \"max_snapshots\": %d\n", m_maxSnapshots);
+        std::fprintf(fp.get(), "  \"max_snapshots\": %d,\n", m_maxSnapshots);
+        std::fprintf(fp.get(), "  \"max_weekly_snapshots\": %d,\n", m_maxWeeklySnapshots);
+        std::fprintf(fp.get(), "  \"max_size_drop_percent\": %d\n", dropPct);
         std::fprintf(fp.get(), "}\n");
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
         return true;
     }
 
@@ -431,7 +589,15 @@ namespace Network {
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, outResponse);
         }
 
-        return curl_easy_perform(curl);
+        CURLcode rc = curl_easy_perform(curl);
+        if (rc == CURLE_OK) {
+            long httpCode = 0;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+            if (httpCode == 401L) {
+                m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+            }
+        }
+        return rc;
     }
 
     std::string DriveClient::httpGet(
@@ -557,7 +723,29 @@ namespace Network {
         return httpDelete(url, m_accessToken, cancelToken);
     }
 
-    bool DriveClient::refreshAccessToken(std::string* outError, const std::atomic<bool>* cancelToken) {
+    bool DriveClient::trashFile(std::string_view fileId, const std::atomic<bool>* cancelToken) {
+        if (fileId.empty()) return false;
+        if (!refreshAccessToken(nullptr, cancelToken)) return false;
+        std::string url = "https://www.googleapis.com/drive/v3/files/" + std::string(fileId) + "?fields=id";
+        std::string resp = httpPatch(url, "{\"trashed\": true}", m_accessToken, cancelToken);
+        return !resp.empty() && resp.find("\"error\"") == std::string::npos;
+    }
+
+    bool DriveClient::refreshAccessToken(
+        std::string* outError,
+        const std::atomic<bool>* cancelToken,
+        bool forceRefresh
+    ) {
+        if (!forceRefresh && !m_accessToken.empty()) {
+            const std::time_t exp = m_tokenExpiresAt.load(std::memory_order_relaxed);
+            if (exp > 0) {
+                const std::time_t now = std::time(nullptr);
+                if (now + 120 < exp) {
+                    return true;
+                }
+            }
+        }
+
         if (m_refreshToken.empty()) {
             if (outError) *outError = "Refresh token ausente no config.json";
             return false;
@@ -576,11 +764,24 @@ namespace Network {
 
         std::string newTok = extractJsonString(resp, "access_token");
         if (!newTok.empty()) {
-            m_accessToken = newTok;
-            saveConfig();
+            long expiresIn = 3600L;
+            std::string expStr = extractJsonString(resp, "expires_in");
+            if (!expStr.empty()) {
+                char* endPtr = nullptr;
+                long parsed = std::strtol(expStr.c_str(), &endPtr, 10);
+                if (endPtr != expStr.c_str() && parsed >= 60L && parsed <= 86400L) {
+                    expiresIn = parsed;
+                }
+            }
+            m_tokenExpiresAt.store(std::time(nullptr) + static_cast<std::time_t>(expiresIn), std::memory_order_relaxed);
+            if (m_accessToken != newTok) {
+                m_accessToken = newTok;
+                saveConfig();
+            }
             return true;
         }
 
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
         std::string errDesc = extractJsonString(resp, "error_description");
         if (errDesc.empty()) errDesc = extractJsonString(resp, "error");
         if (outError) *outError = errDesc.empty() ? "Erro ao renovar token" : errDesc;
@@ -588,7 +789,7 @@ namespace Network {
     }
 
     bool DriveClient::testConnection(std::string* outError) {
-        if (!refreshAccessToken(outError)) {
+        if (!refreshAccessToken(outError, nullptr, true)) {
             return false;
         }
         std::string resp = httpGet("https://www.googleapis.com/drive/v3/about?fields=user", m_accessToken);
@@ -600,18 +801,31 @@ namespace Network {
     }
 
     std::string DriveClient::ensureFolderExists(std::string_view folderName, const std::atomic<bool>* cancelToken) {
-        refreshAccessToken(nullptr, cancelToken);
+        if (!refreshAccessToken(nullptr, cancelToken)) {
+            return "";
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_rootFolderVerified && !m_folderId.empty() && folderName == m_folderName) {
+                return m_folderId;
+            }
+        }
 
         // 1. Reutiliza m_folderId salvo no config.json se ainda existir no Drive
         if (!m_folderId.empty()) {
-            std::string checkUrl = "https://www.googleapis.com/drive/v3/files/" + m_folderId + "?fields=id,name,trashed";
+            std::string checkUrl = "https://www.googleapis.com/drive/v3/files/" + m_folderId + "?fields=id,trashed";
             std::string checkResp = httpGet(checkUrl, m_accessToken, cancelToken);
             if (!checkResp.empty() && checkResp.find("\"error\"") == std::string::npos) {
                 std::string verifiedId = extractJsonString(checkResp, "id");
                 if (!verifiedId.empty()) {
                     if (checkResp.find("\"trashed\": true") != std::string::npos ||
                         checkResp.find("\"trashed\":true") != std::string::npos) {
-                        httpPatch("https://www.googleapis.com/drive/v3/files/" + verifiedId, "{\"trashed\": false}", m_accessToken, cancelToken);
+                        httpPatch("https://www.googleapis.com/drive/v3/files/" + verifiedId + "?fields=id", "{\"trashed\": false}", m_accessToken, cancelToken);
+                    }
+                    if (folderName == m_folderName) {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        m_rootFolderVerified = true;
                     }
                     return verifiedId;
                 }
@@ -620,7 +834,7 @@ namespace Network {
 
         // 2. Busca pasta raiz mais antiga (orderBy=createdTime) para evitar duplicatas
         std::string q = "mimeType='application/vnd.google-apps.folder' and name='" + std::string(folderName) + "' and 'root' in parents and trashed=false";
-        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) + "&fields=files(id,name)&orderBy=createdTime";
+        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) + "&fields=files(id)&orderBy=createdTime";
         std::string resp = httpGet(url, m_accessToken, cancelToken);
 
         // Guarda anti-duplicação: nunca cria pasta nova se a consulta GET falhou
@@ -632,18 +846,26 @@ namespace Network {
         std::string foundId = extractJsonString(resp, "id");
         if (!foundId.empty()) {
             m_folderId = foundId;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_rootFolderVerified = (folderName == m_folderName);
+            }
             saveConfig();
             return foundId;
         }
 
         // 3. Verifica também na lixeira antes de criar uma nova pasta
         std::string trashQ = "mimeType='application/vnd.google-apps.folder' and name='" + std::string(folderName) + "' and 'root' in parents and trashed=true";
-        std::string trashUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(trashQ) + "&fields=files(id,name)&orderBy=createdTime";
+        std::string trashUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(trashQ) + "&fields=files(id)&orderBy=createdTime";
         std::string trashResp = httpGet(trashUrl, m_accessToken, cancelToken);
         std::string trashedId = extractJsonString(trashResp, "id");
         if (!trashedId.empty()) {
-            httpPatch("https://www.googleapis.com/drive/v3/files/" + trashedId, "{\"trashed\": false}", m_accessToken, cancelToken);
+            httpPatch("https://www.googleapis.com/drive/v3/files/" + trashedId + "?fields=id", "{\"trashed\": false}", m_accessToken, cancelToken);
             m_folderId = trashedId;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_rootFolderVerified = (folderName == m_folderName);
+            }
             saveConfig();
             Utils::Logger::log("DRIVE", "Pasta raiz recuperada da lixeira: " + trashedId);
             return trashedId;
@@ -651,10 +873,14 @@ namespace Network {
 
         // 4. Somente cria nova pasta se confirmado que não existe nenhuma
         std::string createJson = "{\"name\": \"" + std::string(folderName) + "\", \"mimeType\": \"application/vnd.google-apps.folder\"}";
-        std::string createResp = httpPost("https://www.googleapis.com/drive/v3/files", createJson, m_accessToken, cancelToken);
+        std::string createResp = httpPost("https://www.googleapis.com/drive/v3/files?fields=id", createJson, m_accessToken, cancelToken);
         std::string newId = extractJsonString(createResp, "id");
         if (!newId.empty()) {
             m_folderId = newId;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_rootFolderVerified = (folderName == m_folderName);
+            }
             saveConfig();
             return newId;
         }
@@ -667,10 +893,21 @@ namespace Network {
         const std::atomic<bool>* cancelToken
     ) {
         if (parentFolderId.empty()) return "";
-        refreshAccessToken(nullptr, cancelToken);
+        if (!refreshAccessToken(nullptr, cancelToken)) {
+            return "";
+        }
+
+        std::string cacheKey = std::string(parentFolderId) + "/" + std::string(folderName);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_folderCache.find(cacheKey);
+            if (it != m_folderCache.end() && !it->second.empty()) {
+                return it->second;
+            }
+        }
 
         std::string q = "mimeType='application/vnd.google-apps.folder' and name='" + std::string(folderName) + "' and '" + std::string(parentFolderId) + "' in parents and trashed=false";
-        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) + "&fields=files(id,name)&orderBy=createdTime";
+        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) + "&fields=files(id)&orderBy=createdTime";
         std::string resp = httpGet(url, m_accessToken, cancelToken);
 
         if (resp.empty() || resp.find("\"error\"") != std::string::npos || resp.find("\"files\"") == std::string::npos) {
@@ -679,12 +916,19 @@ namespace Network {
 
         std::string foundId = extractJsonString(resp, "id");
         if (!foundId.empty()) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_folderCache[cacheKey] = foundId;
             return foundId;
         }
 
         std::string createJson = "{\"name\": \"" + std::string(folderName) + "\", \"mimeType\": \"application/vnd.google-apps.folder\", \"parents\": [\"" + std::string(parentFolderId) + "\"]}";
-        std::string createResp = httpPost("https://www.googleapis.com/drive/v3/files", createJson, m_accessToken, cancelToken);
-        return extractJsonString(createResp, "id");
+        std::string createResp = httpPost("https://www.googleapis.com/drive/v3/files?fields=id", createJson, m_accessToken, cancelToken);
+        std::string createdId = extractJsonString(createResp, "id");
+        if (!createdId.empty()) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_folderCache[cacheKey] = createdId;
+        }
+        return createdId;
     }
 
     std::string DriveClient::findFileInFolder(
@@ -696,7 +940,7 @@ namespace Network {
 
         // 1. Procura arquivo ativo
         std::string rawQ = "name='" + std::string(fileName) + "' and '" + std::string(parentFolderId) + "' in parents and trashed=false";
-        std::string searchUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(rawQ) + "&fields=files(id,name,trashed)&orderBy=createdTime";
+        std::string searchUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(rawQ) + "&fields=files(id)&orderBy=createdTime";
         std::string resp = httpGet(searchUrl, m_accessToken, cancelToken);
 
         std::string foundId = extractJsonString(resp, "id");
@@ -706,12 +950,12 @@ namespace Network {
 
         // 2. Se não encontrou, busca na lixeira e recupera via PATCH {"trashed": false}
         std::string trashQ = "name='" + std::string(fileName) + "' and '" + std::string(parentFolderId) + "' in parents and trashed=true";
-        std::string trashUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(trashQ) + "&fields=files(id,name,trashed)";
+        std::string trashUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(trashQ) + "&fields=files(id)";
         std::string trashResp = httpGet(trashUrl, m_accessToken, cancelToken);
         foundId = extractJsonString(trashResp, "id");
 
         if (!foundId.empty()) {
-            httpPatch("https://www.googleapis.com/drive/v3/files/" + foundId, "{\"trashed\": false}", m_accessToken, cancelToken);
+            httpPatch("https://www.googleapis.com/drive/v3/files/" + foundId + "?fields=id", "{\"trashed\": false}", m_accessToken, cancelToken);
             Utils::Logger::log("DRIVE", "Arquivo recuperado da lixeira com sucesso: " + std::string(fileName));
             return foundId;
         }
@@ -730,7 +974,8 @@ namespace Network {
         std::string* outError,
         uint64_t uncompressedSize,
         std::string* outRootFileId,
-        std::string* outSnapshotFileId
+        std::string* outSnapshotFileId,
+        std::string_view sha256Hex
     ) {
         if (outRootFileId) outRootFileId->clear();
         if (outSnapshotFileId) outSnapshotFileId->clear();
@@ -758,7 +1003,7 @@ namespace Network {
             return false;
         }
         uint64_t fileSize = static_cast<uint64_t>(zipStat.st_size);
-        std::string appPropsJson = buildAppPropertiesJson(crc32, uncompressedSize);
+        std::string appPropsJson = buildAppPropertiesJson(crc32, uncompressedSize, sha256Hex);
 
         // 1. Envio do Arquivo Raiz Mutável: Switch Saves/save_<TitleID>.zip
         std::string rootFileName = "save_" + std::string(tidHex) + ".zip";
@@ -784,10 +1029,10 @@ namespace Network {
 
                 ResumableInitRequest initReq;
                 if (!existingFileId.empty()) {
-                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=resumable";
+                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=resumable&fields=id";
                     initReq.method = "PATCH";
                 } else {
-                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable";
+                    initReq.url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id";
                     initReq.method = "POST";
                 }
                 initReq.metadataJson = metaJson;
@@ -817,12 +1062,23 @@ namespace Network {
                 if (stepErr) *stepErr = "Arquivo ZIP local inacessível para upload";
                 return false;
             }
-            std::vector<char> fileBuffer(static_cast<size_t>(fileSize));
-            if (std::fread(fileBuffer.data(), 1, static_cast<size_t>(fileSize), fp.get()) != static_cast<size_t>(fileSize)) {
-                if (stepErr) *stepErr = "Falha na leitura do arquivo ZIP local";
-                return false;
-            }
-            fp.reset();
+
+            MultipartStreamReader reader;
+            reader.prefix =
+                "--foo_bar_baz\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
+                metaJson +
+                "\r\n\r\n--foo_bar_baz\r\n"
+                "Content-Type: application/zip\r\n\r\n";
+            reader.file = fp.get();
+            reader.fileRemaining = fileSize;
+            reader.suffix = "\r\n--foo_bar_baz--";
+            reader.cancelToken = cancelToken;
+
+            const uint64_t totalPayloadSize =
+                static_cast<uint64_t>(reader.prefix.size()) +
+                fileSize +
+                static_cast<uint64_t>(reader.suffix.size());
 
             std::lock_guard<std::mutex> curlLock(m_curlMutex);
             CURL* curl = acquireReusableEasyHandle();
@@ -833,29 +1089,24 @@ namespace Network {
             std::string authHdr = "Authorization: Bearer " + m_accessToken;
             headers.reset(curl_slist_append(headers.release(), authHdr.c_str()));
             headers.reset(curl_slist_append(headers.release(), "Content-Type: multipart/related; boundary=\"foo_bar_baz\""));
+            headers.reset(curl_slist_append(headers.release(), "Expect:"));
 
             if (!existingFileId.empty()) {
-                std::string patchUrl = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=multipart";
+                std::string patchUrl = "https://www.googleapis.com/upload/drive/v3/files/" + std::string(existingFileId) + "?uploadType=multipart&fields=id";
                 curl_easy_setopt(curl, CURLOPT_URL, patchUrl.c_str());
+                curl_easy_setopt(curl, CURLOPT_POST, 1L);
                 curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
             } else {
-                std::string postUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
+                std::string postUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id";
                 curl_easy_setopt(curl, CURLOPT_URL, postUrl.c_str());
                 curl_easy_setopt(curl, CURLOPT_POST, 1L);
             }
 
-            std::string uploadPayload =
-                "--foo_bar_baz\r\n"
-                "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
-                metaJson +
-                "\r\n\r\n--foo_bar_baz\r\n"
-                "Content-Type: application/zip\r\n\r\n";
-            uploadPayload.append(fileBuffer.data(), fileBuffer.size());
-            uploadPayload += "\r\n--foo_bar_baz--";
-
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, uploadPayload.data());
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(uploadPayload.size()));
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, nullptr);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(totalPayloadSize));
+            curl_easy_setopt(curl, CURLOPT_READFUNCTION, MultipartStreamReader::readCallback);
+            curl_easy_setopt(curl, CURLOPT_READDATA, &reader);
 
             CurlProgressData progData{cancelToken, stepProgress};
             curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
@@ -866,8 +1117,23 @@ namespace Network {
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
             CURLcode res = curl_easy_perform(curl);
-            if (res != CURLE_OK) {
-                if (stepErr) *stepErr = (res == CURLE_ABORTED_BY_CALLBACK) ? "Upload cancelado" : curl_easy_strerror(res);
+            long httpCode = 0;
+            if (res == CURLE_OK) {
+                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+                if (httpCode == 401L) {
+                    m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+                }
+            }
+            if (res != CURLE_OK || reader.readError) {
+                if (stepErr) {
+                    if (reader.readError) {
+                        *stepErr = "Falha na leitura em streaming do arquivo ZIP local";
+                    } else if (res == CURLE_ABORTED_BY_CALLBACK) {
+                        *stepErr = "Upload cancelado";
+                    } else {
+                        *stepErr = curl_easy_strerror(res);
+                    }
+                }
                 return false;
             }
             if (outUploadedId) {
@@ -893,6 +1159,9 @@ namespace Network {
         std::string uploadedSnapId;
         sendDriveFile(snapFileName, accountFolderId, "", nullptr, nullptr, &uploadedSnapId);
         if (outSnapshotFileId) *outSnapshotFileId = uploadedSnapId;
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
         return true;
     }
 
@@ -943,6 +1212,9 @@ namespace Network {
             return false;
         }
 
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
         return true;
     }
 
@@ -978,6 +1250,11 @@ namespace Network {
                     info.appCrc32 = parsedCrc;
                     info.hasAppCrc32 = true;
                 }
+                std::string shaHex = extractJsonString(appObj, "sha256");
+                if (Storage::Sha256::isValidSha256Hex(shaHex)) {
+                    info.appSha256 = Storage::Sha256::normalizeHexLower(shaHex);
+                    info.hasAppSha256 = true;
+                }
                 std::string uncompStr = extractJsonString(appObj, "uncompressed_size");
                 if (!uncompStr.empty()) {
                     info.appUncompressedSize = static_cast<uint64_t>(std::strtoull(uncompStr.c_str(), nullptr, 10));
@@ -1008,11 +1285,31 @@ namespace Network {
         if (folderId.empty()) return {};
 
         std::string q = "'" + folderId + "' in parents and trashed=false";
-        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
-                          "&fields=" + urlEncode("files(id,name,modifiedTime,size,appProperties)") + "&pageSize=100";
+        std::string baseUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
+                              "&fields=" + urlEncode("nextPageToken,files(id,name,modifiedTime,size,appProperties)") +
+                              "&pageSize=100";
 
-        std::string resp = httpGet(url, m_accessToken, cancelToken);
-        return parseDriveFilesListResponse(resp);
+        std::vector<DriveFileInfo> allResults;
+        std::string pageToken;
+        for (int page = 0; page < 100; ++page) {
+            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) break;
+            std::string url = baseUrl;
+            if (!pageToken.empty()) {
+                url += "&pageToken=" + urlEncode(pageToken);
+            }
+            std::string resp = httpGet(url, m_accessToken, cancelToken);
+            if (resp.empty()) break;
+
+            auto pageItems = parseDriveFilesListResponse(resp);
+            for (auto& item : pageItems) {
+                allResults.push_back(std::move(item));
+            }
+
+            std::string nextTok = extractNextPageToken(resp);
+            if (nextTok.empty() || nextTok == pageToken) break;
+            pageToken = std::move(nextTok);
+        }
+        return allResults;
     }
 
     std::vector<DriveSnapshotVersion> DriveClient::listGameVersions(
@@ -1035,56 +1332,72 @@ namespace Network {
         std::string accountFolderId = ensureSubFolderExists(targetUid, titleFolderId, cancelToken);
 
         std::string q = "'" + accountFolderId + "' in parents and trashed=false";
-        std::string url = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
-                          "&fields=" + urlEncode("files(id,name,modifiedTime,size,appProperties)") +
-                          "&orderBy=" + urlEncode("modifiedTime desc");
+        std::string baseUrl = "https://www.googleapis.com/drive/v3/files?q=" + urlEncode(q) +
+                              "&fields=" + urlEncode("nextPageToken,files(id,name,modifiedTime,size,appProperties)") +
+                              "&pageSize=100" +
+                              "&orderBy=" + urlEncode("modifiedTime desc");
 
-        std::string resp = httpGet(url, m_accessToken, cancelToken);
-        size_t filesPos = resp.find("\"files\"");
-        size_t arrStart = (filesPos != std::string::npos) ? resp.find('[', filesPos) : std::string::npos;
-        size_t arrEnd = (arrStart != std::string::npos) ? resp.rfind(']') : std::string::npos;
-        size_t cur = (arrStart != std::string::npos) ? (arrStart + 1) : std::string::npos;
-        size_t objStart = 0;
-        size_t objEnd = 0;
-        while (cur != std::string::npos && arrEnd != std::string::npos &&
-               findNextJsonObjectSpan(resp, cur, arrEnd, objStart, objEnd)) {
-            std::string_view obj = std::string_view(resp).substr(objStart, objEnd - objStart + 1);
-            DriveSnapshotVersion ver;
-            ver.fileId = extractJsonString(obj, "id");
-            ver.fileName = extractJsonString(obj, "name");
-            ver.titleId = titleId;
-            ver.accountUid = targetUid;
-            ver.timestampUtc = Utils::TimeUtil::parseIso8601ToUnixTime(extractJsonString(obj, "modifiedTime"));
-
-            std::string szStr = extractJsonString(obj, "size");
-            if (!szStr.empty()) {
-                ver.sizeBytes = static_cast<size_t>(std::strtoull(szStr.c_str(), nullptr, 10));
+        std::string pageToken;
+        for (int page = 0; page < 100; ++page) {
+            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) break;
+            std::string url = baseUrl;
+            if (!pageToken.empty()) {
+                url += "&pageToken=" + urlEncode(pageToken);
             }
 
-            std::string_view appObj = extractNestedJsonObject(obj, "appProperties");
-            if (!appObj.empty()) {
-                u32 parsedAppCrc = 0;
-                if (parseHex32(extractJsonString(appObj, "crc32"), parsedAppCrc)) {
-                    ver.crc32 = parsedAppCrc;
+            std::string resp = httpGet(url, m_accessToken, cancelToken);
+            if (resp.empty()) break;
+
+            size_t filesPos = resp.find("\"files\"");
+            size_t arrStart = (filesPos != std::string::npos) ? resp.find('[', filesPos) : std::string::npos;
+            size_t arrEnd = (arrStart != std::string::npos) ? resp.rfind(']') : std::string::npos;
+            size_t cur = (arrStart != std::string::npos) ? (arrStart + 1) : std::string::npos;
+            size_t objStart = 0;
+            size_t objEnd = 0;
+            while (cur != std::string::npos && arrEnd != std::string::npos &&
+                   findNextJsonObjectSpan(resp, cur, arrEnd, objStart, objEnd)) {
+                std::string_view obj = std::string_view(resp).substr(objStart, objEnd - objStart + 1);
+                DriveSnapshotVersion ver;
+                ver.fileId = extractJsonString(obj, "id");
+                ver.fileName = extractJsonString(obj, "name");
+                ver.titleId = titleId;
+                ver.accountUid = targetUid;
+                ver.timestampUtc = Utils::TimeUtil::parseIso8601ToUnixTime(extractJsonString(obj, "modifiedTime"));
+
+                std::string szStr = extractJsonString(obj, "size");
+                if (!szStr.empty()) {
+                    ver.sizeBytes = static_cast<size_t>(std::strtoull(szStr.c_str(), nullptr, 10));
                 }
+
+                std::string_view appObj = extractNestedJsonObject(obj, "appProperties");
+                if (!appObj.empty()) {
+                    u32 parsedAppCrc = 0;
+                    if (parseHex32(extractJsonString(appObj, "crc32"), parsedAppCrc)) {
+                        ver.crc32 = parsedAppCrc;
+                    }
+                }
+
+                unsigned long long parsedTid = 0;
+                char parsedUid[64] = {0};
+                long long parsedTs = 0;
+                unsigned int parsedCrc = 0;
+
+                if (std::sscanf(ver.fileName.c_str(), "%llX_%63[^_]_%lld_%x.zip", &parsedTid, parsedUid, &parsedTs, &parsedCrc) == 4 ||
+                    std::sscanf(ver.fileName.c_str(), "%llx_%63[^_]_%lld_%x.zip", &parsedTid, parsedUid, &parsedTs, &parsedCrc) == 4) {
+                    ver.titleId = parsedTid;
+                    ver.accountUid = parsedUid;
+                    if (parsedTs > 0) ver.timestampUtc = static_cast<std::time_t>(parsedTs);
+                    if (ver.crc32 == 0) ver.crc32 = parsedCrc;
+                }
+
+                ver.formattedUtcTime = Utils::TimeUtil::formatUtcDateTime(ver.timestampUtc);
+                versions.push_back(std::move(ver));
+                cur = objEnd + 1;
             }
 
-            unsigned long long parsedTid = 0;
-            char parsedUid[64] = {0};
-            long long parsedTs = 0;
-            unsigned int parsedCrc = 0;
-
-            if (std::sscanf(ver.fileName.c_str(), "%llX_%63[^_]_%lld_%x.zip", &parsedTid, parsedUid, &parsedTs, &parsedCrc) == 4 ||
-                std::sscanf(ver.fileName.c_str(), "%llx_%63[^_]_%lld_%x.zip", &parsedTid, parsedUid, &parsedTs, &parsedCrc) == 4) {
-                ver.titleId = parsedTid;
-                ver.accountUid = parsedUid;
-                if (parsedTs > 0) ver.timestampUtc = static_cast<std::time_t>(parsedTs);
-                if (ver.crc32 == 0) ver.crc32 = parsedCrc;
-            }
-
-            ver.formattedUtcTime = Utils::TimeUtil::formatUtcDateTime(ver.timestampUtc);
-            versions.push_back(std::move(ver));
-            cur = objEnd + 1;
+            std::string nextTok = extractNextPageToken(resp);
+            if (nextTok.empty() || nextTok == pageToken) break;
+            pageToken = std::move(nextTok);
         }
 
         std::sort(versions.begin(), versions.end(), [](const DriveSnapshotVersion& a, const DriveSnapshotVersion& b) {

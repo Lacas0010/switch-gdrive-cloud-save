@@ -52,6 +52,7 @@ typedef enum {
     CURLOPT_HTTPHEADER = 10023,
     CURLOPT_POSTFIELDS = 10015,
     CURLOPT_POSTFIELDSIZE = 60,
+    CURLOPT_POSTFIELDSIZE_LARGE = 30120,
     CURLOPT_CUSTOMREQUEST = 10036,
     CURLOPT_POST = 47,
     CURLOPT_UPLOAD = 46,
@@ -96,6 +97,9 @@ struct curl_slist {
 
 #ifndef CURL_GLOBAL_DEFAULT
 #define CURL_GLOBAL_DEFAULT 3L
+#endif
+#ifndef CURL_READFUNC_ABORT
+#define CURL_READFUNC_ABORT ((size_t)0x10000000)
 #endif
 
 static inline CURLcode curl_global_init(long flags) { (void)flags; return CURLE_OK; }

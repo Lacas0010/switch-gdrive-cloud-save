@@ -57,17 +57,17 @@ namespace {
         const std::time_t baseTs = 1760000000;
         return {
             // CRC divergente com timestamp diferente
-            {"drv-1", "save_0100F2C0115B6000_1122334455667788.zip", baseTs + 7200, 12U * 1024U * 1024U, 0x0100F2C0115B6000ULL, 0x99990001U, true, 14U * 1024U * 1024U, "Switch-OLED"},
+            {"drv-1", "save_0100F2C0115B6000_1122334455667788.zip", baseTs + 7200, 12U * 1024U * 1024U, 0x0100F2C0115B6000ULL, 0x99990001U, true, "", false, 14U * 1024U * 1024U, "Switch-OLED"},
             // Nuvem mais recente com outro CRC
-            {"drv-2", "save_01007EF00011E000_1122334455667788.zip", baseTs + 5400, 8U * 1024U * 1024U, 0x01007EF00011E000ULL, 0x88880002U, true, 10U * 1024U * 1024U, "Switch-OLED"},
+            {"drv-2", "save_01007EF00011E000_1122334455667788.zip", baseTs + 5400, 8U * 1024U * 1024U, 0x01007EF00011E000ULL, 0x88880002U, true, "", false, 10U * 1024U * 1024U, "Switch-OLED"},
             // Sincronizado (mesmo CRC e ts próximo)
-            {"drv-3", "save_0100000000010000_1122334455667788.zip", baseTs + 1200, 4U * 1024U * 1024U, 0x0100000000010000ULL, 0x33445566U, true, 5U * 1024U * 1024U, "Switch-Lite"},
+            {"drv-3", "save_0100000000010000_1122334455667788.zip", baseTs + 1200, 4U * 1024U * 1024U, 0x0100000000010000ULL, 0x33445566U, true, "", false, 5U * 1024U * 1024U, "Switch-Lite"},
             // Local mais recente
-            {"drv-4", "save_01006A800016E000_1122334455667788.zip", baseTs + 300, 6U * 1024U * 1024U, 0x01006A800016E000ULL, 0x77770004U, true, 7U * 1024U * 1024U, "Switch-OLED"},
+            {"drv-4", "save_01006A800016E000_1122334455667788.zip", baseTs + 300, 6U * 1024U * 1024U, 0x01006A800016E000ULL, 0x77770004U, true, "", false, 7U * 1024U * 1024U, "Switch-OLED"},
             // Novo no console (não está em localSaves)
-            {"drv-5", "save_01009B90006DC000_1122334455667788.zip", baseTs + 9000, 3U * 1024U * 1024U, 0x01009B90006DC000ULL, 0x66660005U, true, 4U * 1024U * 1024U, "Switch-2"},
+            {"drv-5", "save_01009B90006DC000_1122334455667788.zip", baseTs + 9000, 3U * 1024U * 1024U, 0x01009B90006DC000ULL, 0x66660005U, true, "", false, 4U * 1024U * 1024U, "Switch-2"},
             // Extra para acionar barra de rolagem (6 itens > kMaxVisible=5)
-            {"drv-6", "save_0100E95004038000_1122334455667788.zip", baseTs + 600, 2U * 1024U * 1024U, 0x0100E95004038000ULL, 0x55667788U, true, 3U * 1024U * 1024U, "Switch-OLED"},
+            {"drv-6", "save_0100E95004038000_1122334455667788.zip", baseTs + 600, 2U * 1024U * 1024U, 0x0100E95004038000ULL, 0x55667788U, true, "", false, 3U * 1024U * 1024U, "Switch-OLED"},
         };
     }
 
@@ -116,7 +116,13 @@ namespace Network {
         return true;
     }
 
-    bool DriveClient::refreshAccessToken(std::string* outError, const std::atomic<bool>*) {
+    void DriveClient::invalidateSessionCaches() noexcept {
+        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
+        m_rootFolderVerified = false;
+        m_folderCache.clear();
+    }
+
+    bool DriveClient::refreshAccessToken(std::string* outError, const std::atomic<bool>*, bool) {
         if (outError) outError->clear();
         return true;
     }
@@ -132,13 +138,14 @@ namespace Network {
     bool DriveClient::uploadSaveLockstep(
         u64, std::string_view, std::string_view, u32, std::time_t,
         const std::atomic<bool>*, ProgressCallback, std::string* outError,
-        uint64_t, std::string*, std::string*
+        uint64_t, std::string*, std::string*, std::string_view
     ) {
         if (outError) outError->clear();
         return true;
     }
 
     bool DriveClient::deleteFile(std::string_view, const std::atomic<bool>*) { return true; }
+    bool DriveClient::trashFile(std::string_view, const std::atomic<bool>*) { return true; }
 
     bool DriveClient::downloadFile(
         std::string_view, std::string_view, const std::atomic<bool>*,
@@ -171,6 +178,7 @@ namespace Network {
     std::string DriveClient::httpPatch(std::string_view, std::string_view, std::string_view, const std::atomic<bool>*) { return ""; }
     bool DriveClient::httpDelete(std::string_view, std::string_view, const std::atomic<bool>*) { return true; }
     std::string DriveClient::extractJsonString(std::string_view, std::string_view) { return ""; }
+    std::string DriveClient::extractNextPageToken(std::string_view) { return ""; }
     std::vector<DriveFileInfo> DriveClient::parseDriveFilesListResponse(std::string_view) { return {}; }
     std::string DriveClient::urlEncode(std::string_view v) { return std::string(v); }
     CURL* DriveClient::acquireReusableEasyHandle() { return nullptr; }
@@ -321,7 +329,7 @@ namespace Core {
         stubEnv().engineSteps.erase(this);
     }
 
-    bool SyncEngine::startFullBackup() {
+    bool SyncEngine::startFullBackup(bool) {
         m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
         m_isRunning.store(true);
         m_cancelRequested.store(false);
@@ -337,7 +345,7 @@ namespace Core {
     }
 
     bool SyncEngine::startFullRestore() { return startFullBackup(); }
-    bool SyncEngine::startSingleBackup(u64, const std::string&) { return startFullBackup(); }
+    bool SyncEngine::startSingleBackup(u64, const std::string&, bool) { return startFullBackup(); }
     bool SyncEngine::startSingleRestore(const Network::DriveFileInfo&, const std::string&) { return startFullBackup(); }
     bool SyncEngine::startTestConnection() { return startFullBackup(); }
 

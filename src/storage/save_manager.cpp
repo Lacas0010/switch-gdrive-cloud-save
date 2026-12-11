@@ -216,19 +216,44 @@ namespace Storage {
         MKDIR_M("sdmc:/config");
         MKDIR_M("sdmc:/config/gdrive-sync");
 
-        auto fp = Core::openFile(m_timestampsPath.c_str(), "w");
-        if (!fp) return;
+        std::string tmpPath = m_timestampsPath + ".tmp";
+        std::string bakPath = m_timestampsPath + ".bak";
+        bool renamed = false;
+        auto tmpGuard = Core::makeScopeGuard([&]() {
+            if (!renamed) {
+                std::remove(tmpPath.c_str());
+            }
+        });
 
-        std::fprintf(fp.get(), "{\n");
-        size_t idx = 0;
-        for (const auto& [tid, ts] : m_timestamps) {
-            std::fprintf(fp.get(), "  \"%016llX\": %lld%s\n",
-                         static_cast<unsigned long long>(tid),
-                         static_cast<long long>(ts),
-                         (idx + 1 < m_timestamps.size() ? "," : ""));
-            idx++;
+        {
+            auto fp = Core::openFile(tmpPath.c_str(), "w");
+            if (!fp) return;
+
+            std::fprintf(fp.get(), "{\n");
+            size_t idx = 0;
+            for (const auto& [tid, ts] : m_timestamps) {
+                std::fprintf(fp.get(), "  \"%016llX\": %lld%s\n",
+                             static_cast<unsigned long long>(tid),
+                             static_cast<long long>(ts),
+                             (idx + 1 < m_timestamps.size() ? "," : ""));
+                idx++;
+            }
+            std::fprintf(fp.get(), "}\n");
+            if (std::fflush(fp.get()) != 0 || std::ferror(fp.get())) {
+                return;
+            }
         }
-        std::fprintf(fp.get(), "}\n");
+
+        std::remove(bakPath.c_str());
+        bool movedOrig = (std::rename(m_timestampsPath.c_str(), bakPath.c_str()) == 0);
+        if (std::rename(tmpPath.c_str(), m_timestampsPath.c_str()) != 0) {
+            if (movedOrig) {
+                std::rename(bakPath.c_str(), m_timestampsPath.c_str());
+            }
+            return;
+        }
+        renamed = true;
+        std::remove(bakPath.c_str());
     }
 
     TransactionalRestoreResult SaveManager::restoreSaveFromZip(

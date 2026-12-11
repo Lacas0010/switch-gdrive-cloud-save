@@ -1,4 +1,5 @@
 #include "zip_util.hpp"
+#include "sha256.hpp"
 #include <cstdio>
 #include <cstring>
 #include <cstddef>
@@ -63,6 +64,11 @@ namespace {
         uint16_t comment_len;
     };
 #pragma pack(pop)
+
+    static_assert(offsetof(LocalHeader, compressed_size) == offsetof(LocalHeader, crc32) + sizeof(uint32_t),
+                  "LocalHeader::compressed_size must immediately follow crc32");
+    static_assert(offsetof(LocalHeader, uncompressed_size) == offsetof(LocalHeader, crc32) + 2U * sizeof(uint32_t),
+                  "LocalHeader::uncompressed_size must immediately follow compressed_size");
 
     struct FileEntryMeta {
         std::string relPath;
@@ -246,16 +252,23 @@ bool ZipUtil::zipDirectory(
     auto outZip = Core::openFile(outZipStr.c_str(), "wb");
     if (!outZip) return false;
 
+    bool completed = false;
+    auto outZipCleanup = Core::makeScopeGuard([&]() {
+        if (!completed) {
+            outZip.reset();
+            std::remove(outZipStr.c_str());
+        }
+    });
+
     std::vector<unsigned char> inBuffer(STREAM_BUFFER_SIZE);
     std::vector<unsigned char> outBuffer(STREAM_BUFFER_SIZE);
     std::vector<FileEntryMeta> entries;
+    entries.reserve(fileList.size());
 
     const size_t totalFiles = fileList.size();
 
     for (size_t fIdx = 0; fIdx < totalFiles; ++fIdx) {
         if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
-            outZip.reset();
-            std::remove(outZipStr.c_str());
             return false;
         }
 
@@ -271,46 +284,52 @@ bool ZipUtil::zipDirectory(
         auto inFile = Core::openFile(fullPath.c_str(), "rb");
         if (!inFile) continue;
 
-        uLong crcVal = crc32(0L, Z_NULL, 0);
-        uint32_t uncompressedSize = 0;
-        size_t r = 0;
-        while ((r = std::fread(inBuffer.data(), 1, STREAM_BUFFER_SIZE, inFile.get())) > 0) {
-            crcVal = crc32(crcVal, inBuffer.data(), static_cast<uInt>(r));
-            uncompressedSize += static_cast<uint32_t>(r);
-        }
-        std::fseek(inFile.get(), 0, SEEK_SET);
-
-        uint32_t localOffset = static_cast<uint32_t>(std::ftell(outZip.get()));
+        long rawLocalOffset = std::ftell(outZip.get());
+        if (rawLocalOffset < 0) return false;
+        uint32_t localOffset = static_cast<uint32_t>(rawLocalOffset);
 
         LocalHeader lh{};
         lh.signature = 0x04034b50;
         lh.version_needed = 20;
         lh.flags = 0;
         lh.method = 8; // Deflate
-        lh.crc32 = static_cast<uint32_t>(crcVal);
-        lh.uncompressed_size = uncompressedSize;
         lh.filename_len = static_cast<uint16_t>(relPath.size());
         lh.extra_len = 0;
 
-        std::fwrite(&lh, sizeof(LocalHeader), 1, outZip.get());
-        std::fwrite(relPath.data(), 1, relPath.size(), outZip.get());
+        if (std::fwrite(&lh, sizeof(LocalHeader), 1, outZip.get()) != 1) return false;
+        if (!relPath.empty() && std::fwrite(relPath.data(), 1, relPath.size(), outZip.get()) != relPath.size()) {
+            return false;
+        }
 
-        uint32_t compressedStart = static_cast<uint32_t>(std::ftell(outZip.get()));
+        long rawCompStart = std::ftell(outZip.get());
+        if (rawCompStart < 0) return false;
+        uint32_t compressedStart = static_cast<uint32_t>(rawCompStart);
 
         z_stream strm{};
         if (deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-            continue;
+            return false;
         }
+        auto deflateGuard = Core::makeScopeGuard([&strm]() {
+            deflateEnd(&strm);
+        });
+
+        uLong crcVal = crc32(0L, Z_NULL, 0);
+        uint32_t uncompressedSize = 0;
 
         while (true) {
             if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
-                deflateEnd(&strm);
-                outZip.reset();
-                std::remove(outZipStr.c_str());
                 return false;
             }
 
             size_t bytesRead = std::fread(inBuffer.data(), 1, STREAM_BUFFER_SIZE, inFile.get());
+            if (std::ferror(inFile.get())) {
+                return false;
+            }
+            if (bytesRead > 0) {
+                crcVal = crc32(crcVal, inBuffer.data(), static_cast<uInt>(bytesRead));
+                uncompressedSize += static_cast<uint32_t>(bytesRead);
+            }
+
             strm.avail_in = static_cast<uInt>(bytesRead);
             strm.next_in = inBuffer.data();
             int flush = (bytesRead < STREAM_BUFFER_SIZE) ? Z_FINISH : Z_NO_FLUSH;
@@ -322,7 +341,9 @@ bool ZipUtil::zipDirectory(
                 ret = deflate(&strm, flush);
                 size_t have = STREAM_BUFFER_SIZE - strm.avail_out;
                 if (have > 0) {
-                    std::fwrite(outBuffer.data(), 1, have, outZip.get());
+                    if (std::fwrite(outBuffer.data(), 1, have, outZip.get()) != have) {
+                        return false;
+                    }
                 }
             } while (strm.avail_out == 0 && ret != Z_STREAM_END);
 
@@ -331,15 +352,29 @@ bool ZipUtil::zipDirectory(
             }
         }
 
+        deflateGuard.dismiss();
         deflateEnd(&strm);
         inFile.reset();
 
-        uint32_t compressedEnd = static_cast<uint32_t>(std::ftell(outZip.get()));
+        long rawCompEnd = std::ftell(outZip.get());
+        if (rawCompEnd < rawCompStart) return false;
+        uint32_t compressedEnd = static_cast<uint32_t>(rawCompEnd);
         uint32_t compressedSize = compressedEnd - compressedStart;
 
-        std::fseek(outZip.get(), static_cast<long>(localOffset + offsetof(LocalHeader, compressed_size)), SEEK_SET);
-        std::fwrite(&compressedSize, sizeof(uint32_t), 1, outZip.get());
-        std::fseek(outZip.get(), compressedEnd, SEEK_SET);
+        const uint32_t patchedMeta[3] = {
+            static_cast<uint32_t>(crcVal),
+            compressedSize,
+            uncompressedSize
+        };
+        if (std::fseek(outZip.get(), static_cast<long>(localOffset + offsetof(LocalHeader, crc32)), SEEK_SET) != 0) {
+            return false;
+        }
+        if (std::fwrite(patchedMeta, sizeof(uint32_t), 3U, outZip.get()) != 3U) {
+            return false;
+        }
+        if (std::fseek(outZip.get(), static_cast<long>(compressedEnd), SEEK_SET) != 0) {
+            return false;
+        }
 
         FileEntryMeta meta;
         meta.relPath = relPath;
@@ -347,10 +382,12 @@ bool ZipUtil::zipDirectory(
         meta.compressedSize = compressedSize;
         meta.uncompressedSize = uncompressedSize;
         meta.localOffset = localOffset;
-        entries.push_back(meta);
+        entries.push_back(std::move(meta));
     }
 
-    uint32_t cdOffset = static_cast<uint32_t>(std::ftell(outZip.get()));
+    long rawCdOffset = std::ftell(outZip.get());
+    if (rawCdOffset < 0) return false;
+    uint32_t cdOffset = static_cast<uint32_t>(rawCdOffset);
 
     for (const auto& meta : entries) {
         CentralHeader ch{};
@@ -365,11 +402,16 @@ bool ZipUtil::zipDirectory(
         ch.filename_len = static_cast<uint16_t>(meta.relPath.size());
         ch.local_header_offset = meta.localOffset;
 
-        std::fwrite(&ch, sizeof(CentralHeader), 1, outZip.get());
-        std::fwrite(meta.relPath.data(), 1, meta.relPath.size(), outZip.get());
+        if (std::fwrite(&ch, sizeof(CentralHeader), 1, outZip.get()) != 1) return false;
+        if (!meta.relPath.empty() &&
+            std::fwrite(meta.relPath.data(), 1, meta.relPath.size(), outZip.get()) != meta.relPath.size()) {
+            return false;
+        }
     }
 
-    uint32_t cdEnd = static_cast<uint32_t>(std::ftell(outZip.get()));
+    long rawCdEnd = std::ftell(outZip.get());
+    if (rawCdEnd < rawCdOffset) return false;
+    uint32_t cdEnd = static_cast<uint32_t>(rawCdEnd);
     uint32_t cdSize = cdEnd - cdOffset;
 
     EndOfCentralDir eocd{};
@@ -379,7 +421,10 @@ bool ZipUtil::zipDirectory(
     eocd.cd_size = cdSize;
     eocd.cd_offset = cdOffset;
 
-    std::fwrite(&eocd, sizeof(EndOfCentralDir), 1, outZip.get());
+    if (std::fwrite(&eocd, sizeof(EndOfCentralDir), 1, outZip.get()) != 1) return false;
+    if (std::fflush(outZip.get()) != 0 || std::ferror(outZip.get())) return false;
+
+    completed = true;
     return true;
 }
 
@@ -560,78 +605,391 @@ bool ZipUtil::parseCrc32Hex(std::string_view hexStr, u32& outCrc) noexcept {
     return true;
 }
 
+namespace {
+    bool computeDirectoryDigestsImpl(
+        std::string_view dirPath,
+        std::string* outSha256Hex,
+        u32* outCrc,
+        uint64_t& outTotalBytes,
+        uint64_t& outFileCount,
+        const std::atomic<bool>* cancelToken
+    ) {
+        if (outSha256Hex) outSha256Hex->clear();
+        if (outCrc) *outCrc = 0;
+        outTotalBytes = 0;
+        outFileCount = 0;
+
+        std::vector<std::string> files;
+        ZipUtil::listFilesRecursive(dirPath, "", files);
+        if (files.empty()) {
+            return false;
+        }
+
+        struct NormalizedEntry {
+            std::string normalized;
+            std::string original;
+        };
+        std::vector<NormalizedEntry> entries;
+        entries.reserve(files.size());
+        for (const auto& f : files) {
+            std::string norm = f;
+            for (char& ch : norm) {
+                if (ch == '\\') ch = '/';
+            }
+            entries.push_back({std::move(norm), f});
+        }
+        std::sort(entries.begin(), entries.end(), [](const NormalizedEntry& a, const NormalizedEntry& b) {
+            return a.normalized < b.normalized;
+        });
+
+        constexpr size_t kDigestBufferSize = 64U * 1024U;
+        std::vector<unsigned char> buffer(kDigestBufferSize);
+        Sha256 sha;
+        uLong runningCrc = crc32(0L, Z_NULL, 0);
+
+        std::string base(dirPath);
+        if (!base.empty() && base.back() != '/' && base.back() != '\\') {
+            base.push_back('/');
+        }
+
+        for (const auto& item : entries) {
+            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                return false;
+            }
+
+            std::string fullPath = base + item.original;
+            struct stat st{};
+            if (outSha256Hex != nullptr && stat(fullPath.c_str(), &st) != 0) {
+                return false;
+            }
+
+            auto fp = Core::openFile(fullPath.c_str(), "rb");
+            if (!fp) {
+                return false;
+            }
+
+            const unsigned char nul = 0U;
+            if (outCrc) {
+                runningCrc = crc32(
+                    runningCrc,
+                    reinterpret_cast<const unsigned char*>(item.normalized.data()),
+                    static_cast<uInt>(item.normalized.size())
+                );
+                runningCrc = crc32(runningCrc, &nul, 1);
+            }
+            if (outSha256Hex) {
+                sha.update("FILE\0", 5U);
+                sha.updateString(item.normalized);
+                sha.update(&nul, 1U);
+                std::string sizeTag = std::to_string(static_cast<unsigned long long>(st.st_size));
+                sha.updateString(sizeTag);
+                sha.update(&nul, 1U);
+            }
+
+            size_t bytesRead = 0;
+            while ((bytesRead = std::fread(buffer.data(), 1, kDigestBufferSize, fp.get())) > 0) {
+                if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                    return false;
+                }
+                if (outCrc) {
+                    runningCrc = crc32(runningCrc, buffer.data(), static_cast<uInt>(bytesRead));
+                }
+                if (outSha256Hex) {
+                    sha.update(buffer.data(), bytesRead);
+                }
+                outTotalBytes += static_cast<uint64_t>(bytesRead);
+            }
+            if (std::ferror(fp.get())) {
+                return false;
+            }
+
+            if (outCrc) {
+                runningCrc = crc32(runningCrc, &nul, 1);
+            }
+            if (outSha256Hex) {
+                const unsigned char nl = '\n';
+                sha.update(&nl, 1U);
+            }
+            ++outFileCount;
+        }
+
+        if (outCrc) {
+            *outCrc = static_cast<u32>(runningCrc);
+        }
+        if (outSha256Hex) {
+            *outSha256Hex = sha.finalizeHex();
+            return (outFileCount > 0 && outSha256Hex->size() == 64U);
+        }
+        return outFileCount > 0;
+    }
+} // namespace
+
+bool ZipUtil::calculateDirectoryDigest(
+    std::string_view dirPath,
+    std::string& outSha256Hex,
+    u32& outCrc,
+    uint64_t& outTotalBytes,
+    uint64_t& outFileCount,
+    const std::atomic<bool>* cancelToken
+) {
+    return computeDirectoryDigestsImpl(
+        dirPath,
+        &outSha256Hex,
+        &outCrc,
+        outTotalBytes,
+        outFileCount,
+        cancelToken
+    );
+}
+
 bool ZipUtil::calculateDirectoryCrc32(
     std::string_view dirPath,
     u32& outCrc,
     uint64_t& outTotalBytes,
     const std::atomic<bool>* cancelToken
 ) {
-    outCrc = 0;
-    outTotalBytes = 0;
+    uint64_t fileCount = 0;
+    return computeDirectoryDigestsImpl(
+        dirPath,
+        nullptr,
+        &outCrc,
+        outTotalBytes,
+        fileCount,
+        cancelToken
+    );
+}
 
-    std::vector<std::string> files;
-    listFilesRecursive(dirPath, "", files);
-    if (files.empty()) {
+bool ZipUtil::calculateDirectorySha256(
+    std::string_view dirPath,
+    std::string& outSha256Hex,
+    uint64_t& outTotalBytes,
+    uint64_t& outFileCount,
+    const std::atomic<bool>* cancelToken
+) {
+    return computeDirectoryDigestsImpl(
+        dirPath,
+        &outSha256Hex,
+        nullptr,
+        outTotalBytes,
+        outFileCount,
+        cancelToken
+    );
+}
+
+bool ZipUtil::verifyZipIntegrity(
+    std::string_view zipPath,
+    uint64_t* outUncompressedBytes,
+    uint64_t* outFileCount,
+    std::string* outError,
+    const std::atomic<bool>* cancelToken
+) {
+    if (outUncompressedBytes) *outUncompressedBytes = 0;
+    if (outFileCount) *outFileCount = 0;
+    if (outError) outError->clear();
+
+    std::string zipPathStr(zipPath);
+    auto fp = Core::openFile(zipPathStr.c_str(), "rb");
+    if (!fp) {
+        if (outError) *outError = "Arquivo ZIP não encontrado para validação de integridade.";
         return false;
     }
 
-    struct NormalizedEntry {
-        std::string normalized;
-        std::string original;
-    };
-    std::vector<NormalizedEntry> entries;
-    entries.reserve(files.size());
-    for (const auto& f : files) {
-        std::string norm = f;
-        for (char& ch : norm) {
-            if (ch == '\\') ch = '/';
+    if (std::fseek(fp.get(), 0, SEEK_END) != 0) {
+        if (outError) *outError = "Falha ao ler tamanho do arquivo ZIP.";
+        return false;
+    }
+    long fileSize = std::ftell(fp.get());
+    if (fileSize <= 0) {
+        if (outError) *outError = "Arquivo ZIP vazio (0 bytes).";
+        return false;
+    }
+    if (fileSize < static_cast<long>(sizeof(EndOfCentralDir))) {
+        if (outError) *outError = "Arquivo ZIP truncado (menor que o rodapé EOCD).";
+        return false;
+    }
+
+    long searchLen = std::min(fileSize, 65536L + static_cast<long>(sizeof(EndOfCentralDir)));
+    long searchStart = fileSize - searchLen;
+    std::fseek(fp.get(), searchStart, SEEK_SET);
+
+    std::vector<unsigned char> searchBuf(static_cast<size_t>(searchLen));
+    if (std::fread(searchBuf.data(), 1, static_cast<size_t>(searchLen), fp.get()) != static_cast<size_t>(searchLen)) {
+        if (outError) *outError = "Falha na leitura do rodapé PKZIP.";
+        return false;
+    }
+
+    long eocdOffset = -1;
+    for (long i = searchLen - static_cast<long>(sizeof(EndOfCentralDir)); i >= 0; --i) {
+        uint32_t sig = 0;
+        std::memcpy(&sig, &searchBuf[static_cast<size_t>(i)], sizeof(uint32_t));
+        if (sig == 0x06054b50U) {
+            eocdOffset = searchStart + i;
+            break;
         }
-        entries.push_back({std::move(norm), f});
-    }
-    std::sort(entries.begin(), entries.end(), [](const NormalizedEntry& a, const NormalizedEntry& b) {
-        return a.normalized < b.normalized;
-    });
-
-    constexpr size_t kDirHashBufferSize = 64 * 1024;
-    std::vector<unsigned char> buffer(kDirHashBufferSize);
-    uLong runningCrc = crc32(0L, Z_NULL, 0);
-
-    std::string base(dirPath);
-    if (!base.empty() && base.back() != '/' && base.back() != '\\') {
-        base.push_back('/');
     }
 
-    for (const auto& item : entries) {
+    if (eocdOffset < 0) {
+        if (outError) *outError = "Assinatura PKZIP EOCD ausente (arquivo corrompido).";
+        return false;
+    }
+
+    std::fseek(fp.get(), eocdOffset, SEEK_SET);
+    EndOfCentralDir eocd{};
+    if (std::fread(&eocd, sizeof(EndOfCentralDir), 1, fp.get()) != 1) {
+        if (outError) *outError = "Falha ao ler cabeçalho EOCD do ZIP.";
+        return false;
+    }
+
+    if (eocd.total_records == 0) {
+        if (outError) *outError = "Arquivo ZIP sem entradas de save (0 arquivos).";
+        return false;
+    }
+    if (static_cast<uint64_t>(eocd.cd_offset) >= static_cast<uint64_t>(fileSize)) {
+        if (outError) *outError = "Offset do diretório central PKZIP inválido.";
+        return false;
+    }
+
+    std::fseek(fp.get(), static_cast<long>(eocd.cd_offset), SEEK_SET);
+    std::vector<unsigned char> inBuffer(STREAM_BUFFER_SIZE);
+    std::vector<unsigned char> outBuffer(STREAM_BUFFER_SIZE);
+
+    uint64_t totalUncomp = 0;
+    uint64_t regularFiles = 0;
+
+    for (uint16_t i = 0; i < eocd.total_records; ++i) {
         if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+            if (outError) *outError = "Validação de integridade cancelada.";
             return false;
         }
 
-        runningCrc = crc32(
-            runningCrc,
-            reinterpret_cast<const unsigned char*>(item.normalized.data()),
-            static_cast<uInt>(item.normalized.size())
-        );
-        const unsigned char sep = 0;
-        runningCrc = crc32(runningCrc, &sep, 1);
-
-        std::string fullPath = base + item.original;
-        auto fp = Core::openFile(fullPath.c_str(), "rb");
-        if (!fp) {
+        CentralHeader ch{};
+        if (std::fread(&ch, sizeof(CentralHeader), 1, fp.get()) != 1 || ch.signature != 0x02014b50U) {
+            if (outError) *outError = "Cabeçalho central PKZIP inválido ou corrompido.";
             return false;
         }
 
-        size_t bytesRead = 0;
-        while ((bytesRead = std::fread(buffer.data(), 1, kDirHashBufferSize, fp.get())) > 0) {
-            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+        std::string filename(ch.filename_len, '\0');
+        if (ch.filename_len > 0 && std::fread(filename.data(), 1, ch.filename_len, fp.get()) != ch.filename_len) {
+            if (outError) *outError = "Nome de arquivo truncado no diretório central PKZIP.";
+            return false;
+        }
+
+        if (ch.extra_len > 0) std::fseek(fp.get(), ch.extra_len, SEEK_CUR);
+        if (ch.comment_len > 0) std::fseek(fp.get(), ch.comment_len, SEEK_CUR);
+
+        long nextCdPos = std::ftell(fp.get());
+        if (!filename.empty() && filename.back() == '/') {
+            std::fseek(fp.get(), nextCdPos, SEEK_SET);
+            continue;
+        }
+
+        if (static_cast<uint64_t>(ch.local_header_offset) + sizeof(LocalHeader) > static_cast<uint64_t>(fileSize)) {
+            if (outError) *outError = "Cabeçalho local fora dos limites do arquivo: " + filename;
+            return false;
+        }
+
+        std::fseek(fp.get(), static_cast<long>(ch.local_header_offset), SEEK_SET);
+        LocalHeader lh{};
+        if (std::fread(&lh, sizeof(LocalHeader), 1, fp.get()) != 1 || lh.signature != 0x04034b50U) {
+            if (outError) *outError = "Cabeçalho local PKZIP corrompido para: " + filename;
+            return false;
+        }
+        std::fseek(fp.get(), lh.filename_len + lh.extra_len, SEEK_CUR);
+
+        uLong computedCrc = crc32(0L, Z_NULL, 0);
+        uint64_t decodedBytes = 0;
+
+        if (ch.method == 0) {
+            size_t remaining = ch.compressed_size;
+            while (remaining > 0) {
+                if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                    if (outError) *outError = "Validação de integridade cancelada.";
+                    return false;
+                }
+                size_t toRead = std::min(remaining, STREAM_BUFFER_SIZE);
+                size_t r = std::fread(inBuffer.data(), 1, toRead, fp.get());
+                if (r == 0) {
+                    if (outError) *outError = "Fluxo Store truncado em: " + filename;
+                    return false;
+                }
+                computedCrc = crc32(computedCrc, inBuffer.data(), static_cast<uInt>(r));
+                decodedBytes += static_cast<uint64_t>(r);
+                remaining -= r;
+            }
+        } else if (ch.method == 8) {
+            z_stream strm{};
+            if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
+                if (outError) *outError = "Falha ao inicializar zlib inflate.";
                 return false;
             }
-            runningCrc = crc32(runningCrc, buffer.data(), static_cast<uInt>(bytesRead));
-            outTotalBytes += static_cast<uint64_t>(bytesRead);
+            auto inflateGuard = Core::makeScopeGuard([&strm]() {
+                inflateEnd(&strm);
+            });
+
+            size_t remainingComp = ch.compressed_size;
+            int ret = Z_OK;
+            while (remainingComp > 0 && ret != Z_STREAM_END) {
+                if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                    if (outError) *outError = "Validação de integridade cancelada.";
+                    return false;
+                }
+                size_t toRead = std::min(remainingComp, STREAM_BUFFER_SIZE);
+                size_t r = std::fread(inBuffer.data(), 1, toRead, fp.get());
+                if (r == 0) {
+                    if (outError) *outError = "Fluxo Deflate truncado em: " + filename;
+                    return false;
+                }
+                remainingComp -= r;
+
+                strm.avail_in = static_cast<uInt>(r);
+                strm.next_in = inBuffer.data();
+
+                do {
+                    strm.avail_out = static_cast<uInt>(STREAM_BUFFER_SIZE);
+                    strm.next_out = outBuffer.data();
+                    ret = inflate(&strm, Z_NO_FLUSH);
+                    if (ret == Z_STREAM_ERROR || ret == Z_NEED_DICT || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+                        if (outError) *outError = "Dados Deflate corrompidos em: " + filename;
+                        return false;
+                    }
+                    size_t have = STREAM_BUFFER_SIZE - strm.avail_out;
+                    if (have > 0) {
+                        computedCrc = crc32(computedCrc, outBuffer.data(), static_cast<uInt>(have));
+                        decodedBytes += static_cast<uint64_t>(have);
+                    }
+                } while (strm.avail_out == 0 && ret != Z_STREAM_END);
+            }
+
+            if (ch.uncompressed_size > 0 && ret != Z_STREAM_END) {
+                if (outError) *outError = "Fluxo Deflate incompleto em: " + filename;
+                return false;
+            }
+        } else {
+            if (outError) *outError = "Método de compressão ZIP não suportado em: " + filename;
+            return false;
         }
-        runningCrc = crc32(runningCrc, &sep, 1);
+
+        if (decodedBytes != static_cast<uint64_t>(ch.uncompressed_size)) {
+            if (outError) *outError = "Tamanho descomprimido divergente em: " + filename;
+            return false;
+        }
+        if (static_cast<uint32_t>(computedCrc) != ch.crc32) {
+            if (outError) *outError = "Checksum CRC32 inválido em: " + filename;
+            return false;
+        }
+
+        totalUncomp += decodedBytes;
+        ++regularFiles;
+        std::fseek(fp.get(), nextCdPos, SEEK_SET);
     }
 
-    outCrc = static_cast<u32>(runningCrc);
+    if (regularFiles == 0 || totalUncomp == 0) {
+        if (outError) *outError = "Pacote ZIP sem conteúdo válido de save (0 bytes descomprimidos).";
+        return false;
+    }
+
+    if (outUncompressedBytes) *outUncompressedBytes = totalUncomp;
+    if (outFileCount) *outFileCount = regularFiles;
     return true;
 }
 

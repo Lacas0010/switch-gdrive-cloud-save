@@ -18,18 +18,27 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.3.0
+APP_VERSION     := 0.4.0
+
+DEBUG           ?= 0
+ifeq ($(DEBUG),1)
+DEBUG_CFLAGS    := -g
+STRIP_LDFLAGS   := -Wl,-Map,$(OUTPUT).map -Wl,--gc-sections
+else
+DEBUG_CFLAGS    :=
+STRIP_LDFLAGS   := -Wl,--gc-sections,-s
+endif
 
 ARCH            := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
 DEFINES         := -D__SWITCH__ -DAPP_VERSION_STR=\"$(APP_VERSION)\"
 
-CFLAGS          := -g -Wall -O2 -ffunction-sections -fdata-sections \
+CFLAGS          := $(DEBUG_CFLAGS) -Wall -Wextra -O2 -ffunction-sections -fdata-sections \
                    $(ARCH) $(DEFINES)
 
 CXXFLAGS        := $(CFLAGS) -std=gnu++20 -fno-rtti -fno-exceptions
 
-ASFLAGS         := -g $(ARCH)
+ASFLAGS         := $(DEBUG_CFLAGS) $(ARCH)
 
 # Bibliotecas necessarias
 LIBS            := -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
@@ -41,6 +50,7 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 
 export OUTPUT   := $(CURDIR)/$(TARGET)
 export TOPDIR   := $(CURDIR)
+export DEBUG
 
 export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR  := $(CURDIR)/$(BUILD)
@@ -56,6 +66,7 @@ CPPFILES        := ../src/main.cpp \
                    ../src/network/resumable_upload.cpp \
                    ../src/network/updater.cpp \
                    ../src/storage/save_manager.cpp \
+                   ../src/storage/sha256.cpp \
                    ../src/storage/space_guard.cpp \
                    ../src/storage/sync_manifest.cpp \
                    ../src/storage/zip_util.cpp \
@@ -67,7 +78,8 @@ CPPFILES        := ../src/main.cpp \
                    ../src/ui/screen_restore.cpp \
                    ../src/ui/ui_manager.cpp \
                    ../src/utils/log.cpp \
-                   ../src/utils/time_util.cpp
+                   ../src/utils/time_util.cpp \
+                   ../src/utils/title_resolver.cpp
 
 export OFILES   := $(notdir $(CPPFILES:.cpp=.o))
 
@@ -109,95 +121,11 @@ $(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
 $(OUTPUT).nacp:
 	@nacptool --create "$(APP_TITLE)" "$(APP_AUTHOR)" "$(APP_VERSION)" $@
 
-LDFLAGS         := -specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) -Wl,-Map,$(OUTPUT).map -Wl,--gc-sections
+LDFLAGS         := -specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) $(STRIP_LDFLAGS)
 
 $(OUTPUT).elf: $(OFILES)
 	@echo "Ligando $(notdir $@)..."
 	@$(CXX) $(LDFLAGS) $(OFILES) $(LIBPATHS) $(LIBS) -o $@
-
-main.o: $(TOPDIR)/../src/main.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-safety_guards.o: $(TOPDIR)/../src/core/safety_guards.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-sync_engine.o: $(TOPDIR)/../src/core/sync_engine.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-sync_intelligence.o: $(TOPDIR)/../src/core/sync_intelligence.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-curl_session.o: $(TOPDIR)/../src/network/curl_session.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-drive_client.o: $(TOPDIR)/../src/network/drive_client.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-oauth_manager.o: $(TOPDIR)/../src/network/oauth_manager.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-resumable_upload.o: $(TOPDIR)/../src/network/resumable_upload.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-updater.o: $(TOPDIR)/../src/network/updater.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-save_manager.o: $(TOPDIR)/../src/storage/save_manager.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-space_guard.o: $(TOPDIR)/../src/storage/space_guard.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-sync_manifest.o: $(TOPDIR)/../src/storage/sync_manifest.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-zip_util.o: $(TOPDIR)/../src/storage/zip_util.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-font_renderer.o: $(TOPDIR)/../src/ui/font_renderer.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-icons.o: $(TOPDIR)/../src/ui/icons.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-texture_cache.o: $(TOPDIR)/../src/ui/texture_cache.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-screen_main.o: $(TOPDIR)/../src/ui/screen_main.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-screen_select.o: $(TOPDIR)/../src/ui/screen_select.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-ui_manager.o: $(TOPDIR)/../src/ui/ui_manager.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-log.o: $(TOPDIR)/../src/utils/log.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
-
-time_util.o: $(TOPDIR)/../src/utils/time_util.cpp
-	@echo "Compilando $(notdir $<)..."
-	@$(CXX) -MMD -MP -MF $(DEPSDIR)/$*.d $(CXXFLAGS) $(INCLUDE) -c $< -o $@
 
 %.o: %.cpp
 	@echo "Compilando $(notdir $<)..."

@@ -179,7 +179,7 @@ def run_catch2_target(
         return run_res.returncode == 0
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest"):
+        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest", "tests_tmp_stage1_zip", "tests_tmp_stage1_manifest", "tests_tmp_stage3", "tests_tmp_optimizations"):
             for base in (repo_root, unit_dir):
                 p = os.path.join(base, leftover)
                 if os.path.exists(p):
@@ -203,9 +203,14 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(unit_dir, "test_safety_guards.cpp"),
         os.path.join(unit_dir, "test_resumable_upload.cpp"),
         os.path.join(unit_dir, "test_sync_intelligence.cpp"),
+        os.path.join(unit_dir, "test_stage1_dedup_integrity.cpp"),
+        os.path.join(unit_dir, "test_stage2_retention.cpp"),
+        os.path.join(unit_dir, "test_stage3_title_resolver.cpp"),
+        os.path.join(unit_dir, "test_optimizations.cpp"),
         os.path.join(src_dir, "core", "safety_guards.cpp"),
         os.path.join(src_dir, "core", "sync_intelligence.cpp"),
         os.path.join(src_dir, "storage", "save_manager.cpp"),
+        os.path.join(src_dir, "storage", "sha256.cpp"),
         os.path.join(src_dir, "storage", "space_guard.cpp"),
         os.path.join(src_dir, "storage", "sync_manifest.cpp"),
         os.path.join(src_dir, "storage", "zip_util.cpp"),
@@ -215,6 +220,7 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(src_dir, "network", "updater.cpp"),
         os.path.join(src_dir, "ui", "font_renderer.cpp"),
         os.path.join(src_dir, "utils", "time_util.cpp"),
+        os.path.join(src_dir, "utils", "title_resolver.cpp"),
         os.path.join(src_dir, "utils", "log.cpp"),
     ]
 
@@ -222,6 +228,7 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(unit_dir, "test_main.cpp"),
         os.path.join(unit_dir, "test_ui_static_cache.cpp"),
         os.path.join(src_dir, "core", "sync_intelligence.cpp"),
+        os.path.join(src_dir, "storage", "sha256.cpp"),
         os.path.join(src_dir, "storage", "sync_manifest.cpp"),
         os.path.join(src_dir, "storage", "zip_util.cpp"),
         os.path.join(src_dir, "ui", "icons.cpp"),
@@ -231,12 +238,13 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(src_dir, "ui", "screen_restore.cpp"),
         os.path.join(src_dir, "ui", "ui_manager.cpp"),
         os.path.join(src_dir, "utils", "time_util.cpp"),
+        os.path.join(src_dir, "utils", "title_resolver.cpp"),
         os.path.join(src_dir, "utils", "log.cpp"),
     ]
 
     targets: List[Tuple[str, List[str], List[str]]] = [
-        ("unit_core", core_sources, ["-DUPDATER_NO_CURL"]),
-        ("unit_ui_cache", ui_cache_sources, []),
+        ("unit_core", core_sources, ["-DUPDATER_NO_CURL", "-DTITLE_RESOLVER_NO_CURL"]),
+        ("unit_ui_cache", ui_cache_sources, ["-DTITLE_RESOLVER_NO_CURL"]),
     ]
 
     for name, sources, defines in targets:

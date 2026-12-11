@@ -1,4 +1,5 @@
 #include "sync_manifest.hpp"
+#include "sha256.hpp"
 #include "zip_util.hpp"
 #include <cctype>
 #include <cstdio>
@@ -162,6 +163,7 @@ namespace Storage {
             ManifestEntry e;
             std::string tidStr;
             std::string crcStr;
+            std::string shaStr;
             int64_t modTime = 0;
 
             extractJsonStringValue(obj, "profile_uid", e.profileUid);
@@ -177,10 +179,15 @@ namespace Storage {
                     e.hasCrc = true;
                 }
             }
+            if (extractJsonStringValue(obj, "sha256", shaStr) && Sha256::isValidSha256Hex(shaStr)) {
+                e.lastSyncedSha256 = Sha256::normalizeHexLower(shaStr);
+                e.hasSha256 = true;
+            }
             if (extractJsonInt64Value(obj, "modified_time", modTime) && modTime > 0) {
                 e.lastSyncedModifiedTime = static_cast<std::time_t>(modTime);
             }
             extractJsonUint64Value(obj, "uncompressed_size", e.lastUncompressedSize);
+            extractJsonUint64Value(obj, "zip_size", e.lastZipSize);
 
             if (e.titleId != 0) {
                 m_entries[makeKey(e.profileUid, e.titleId)] = std::move(e);
@@ -212,16 +219,19 @@ namespace Storage {
                 char tidHex[32];
                 std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(entry.titleId));
                 std::string crcHex = entry.hasCrc ? ZipUtil::formatCrc32Hex(entry.lastSyncedCrc32) : "";
+                std::string shaHex = entry.hasSha256 ? Sha256::normalizeHexLower(entry.lastSyncedSha256) : "";
                 std::fprintf(
                     fp.get(),
-                    "    {\"profile_uid\": \"%s\", \"title_id\": \"%s\", \"crc32\": \"%s\", "
-                    "\"drive_id\": \"%s\", \"modified_time\": %lld, \"uncompressed_size\": %llu}%s\n",
+                    "    {\"profile_uid\": \"%s\", \"title_id\": \"%s\", \"crc32\": \"%s\", \"sha256\": \"%s\", "
+                    "\"drive_id\": \"%s\", \"modified_time\": %lld, \"uncompressed_size\": %llu, \"zip_size\": %llu}%s\n",
                     jsonEscape(entry.profileUid).c_str(),
                     tidHex,
                     crcHex.c_str(),
+                    shaHex.c_str(),
                     jsonEscape(entry.lastSyncedDriveId).c_str(),
                     static_cast<long long>(entry.lastSyncedModifiedTime),
                     static_cast<unsigned long long>(entry.lastUncompressedSize),
+                    static_cast<unsigned long long>(entry.lastZipSize),
                     (idx + 1 < m_entries.size() ? "," : "")
                 );
                 ++idx;

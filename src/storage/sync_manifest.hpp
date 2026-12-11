@@ -14,9 +14,12 @@ namespace Storage {
         u64 titleId = 0;
         u32 lastSyncedCrc32 = 0;
         bool hasCrc = false;
+        std::string lastSyncedSha256;
+        bool hasSha256 = false;
         std::string lastSyncedDriveId;
         std::time_t lastSyncedModifiedTime = 0;
         uint64_t lastUncompressedSize = 0;
+        uint64_t lastZipSize = 0;
     };
 
     class SyncManifest {

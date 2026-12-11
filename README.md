@@ -3,7 +3,7 @@
 Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switch no Google Drive.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.3.0-34A853?style=flat-square" alt="Versão v0.3.0" />
+  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.0-34A853?style=flat-square" alt="Versão v0.4.0" />
   <img src="https://img.shields.io/badge/Plataforma-Nintendo%20Switch-E60012?style=flat-square" alt="Nintendo Switch" />
   <img src="https://img.shields.io/badge/CFW-Atmosph%C3%A8re%201.7%2B-00D2FF?style=flat-square" alt="Atmosphere" />
   <img src="https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0-blue?style=flat-square" alt="Licença GPL-3.0" />
@@ -17,10 +17,13 @@ Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switc
 
 ## Funcionalidades
 
-- **Backup Completo e Seletivo (Sync Inteligente):** Compactação em streaming e sincronização em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis), com `appProperties` no Drive, cálculo determinístico de CRC32 de diretório para pular saves inalterados, detecção de **Conflito divergente** com confirmação explícita e rotação automática de snapshots (`max_snapshots`).
-- **Restauração Transacional, SpaceGuard e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido e verificação preventiva de espaço livre no cartão SD/NAND (`SpaceGuard`) antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
+- **Deduplicação por SHA-256 & Trava Anti-Save Corrompido:** Hash `SHA-256` determinístico do conteúdo real dos arquivos de save (independente de timestamps do `.zip`) salvo em `appProperties.sha256` e `manifest.json` para pular saves inalterados, aliado à validação PKZIP pré-upload (`ZipUtil::verifyZipIntegrity`) e bloqueio automático contra quedas bruscas de tamanho (`> 30%`, configurável via `max_size_drop_percent` e sobreponível com `--force`).
+- **Backup Completo e Seletivo (Sync Inteligente Lockstep):** Compactação Deflate em streaming e sincronização em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis), cálculo simultâneo de SHA-256 + CRC32 (`ZipUtil::calculateDirectoryDigest`), detecção de **Conflito divergente** com confirmação explícita e contagem de `Inalterados (pulados)`.
+- **Rotação Inteligente de Histórico (`Retention Policy`):** Mantém automaticamente por `Title ID` os **5 snapshots mais recentes** (`max_snapshots`) + **1 snapshot semanal ISO-8601 distinto por até 8 semanas** (`max_weekly_snapshots`), enviando excedentes com segurança para a lixeira (`PATCH {"trashed": true}`), com paginação completa (`nextPageToken`), proteção contra apagar o último backup ou após falhas de upload e simulação `--dry-run`.
+- **Resolução de Nomes de Jogos nos Logs (`TitleResolver`):** Traduz cada `Title ID` para `Nome do Jogo [TITLE_ID]` em `sync.log` e `restore.log`, com prioridade máxima para overrides em `custom_titles.json`, cache local enxuto em `titledb_cache.json`, atualização remota opcional em streaming e fallback silencioso offline para `Título Desconhecido [TITLE_ID]`.
+- **Restauração Transacional, SpaceGuard e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido e checagem preventiva de espaço livre no SD/NAND (`SpaceGuard`) antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
 - **Blindagem de Hardware & Trava RTC:** Bloqueio RAII contra auto-sleep do console (`AutoSleepGuard`) durante transferências e atualizações, aliado à trava temporal `MIN_SANE_RTC_TIMESTAMP` (< 2025) contra sobrescritas com relógio descalibrado.
-- **Rede Otimizada (`CURLSH` + Upload Retomável):** Pool compartilhado DNS/SSL com TCP keep-alive e handles persistentes `CURL*`, além de protocolo `uploadType=resumable` em blocos de 2 MB para saves >= 5 MB com retentativas e recuperação `308`/`503`.
+- **Leveza & Rede Otimizada (`CURLSH` + Streaming):** Upload multipart `< 5 MB` em streaming direto de `FILE*` (sem pico de RAM), protocolo `uploadType=resumable` em blocos de 2 MB para saves `>= 5 MB` com recuperação `308`/`503`, parser JSON em streaming para `titledb`, cache de token OAuth e de pastas em sessão, e `?fields=id` nas respostas da API.
 - **Auto-Updater Nativo (GitHub Releases):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, validação binária `NRO0`, substituição atômica e recarga via `envSetNextLoad`.
 - **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628) e recuperação automática de pastas/arquivos na lixeira (`PATCH {"trashed": false}`).
 - **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem assets externos/RomFS, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
@@ -49,7 +52,11 @@ sdmc:/
  └── config/
       └── gdrive-sync/
            ├── config.json              # Credenciais OAuth e configurações locais
-           ├── sync_manifest.json       # Manifesto local CRC32 (gerado automaticamente)
+           ├── custom_titles.json       # Overrides locais de Title ID -> Nome do Jogo (opcional)
+           ├── titledb_cache.json       # Cache enxuto de Title IDs em streaming (opcional)
+           ├── manifest.json            # Manifesto local SHA-256 / CRC32 (gerado automaticamente)
+           ├── sync.log                 # Log de sincronização e retenção (gerado automaticamente)
+           ├── restore.log              # Log de restauração transacional (gerado automaticamente)
            └── cacert.pem               # Certificados de autoridade CA para validação TLS
 ```
 
@@ -86,7 +93,9 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
   "folder_id": "",
   "access_token": "",
   "refresh_token": "",
-  "max_snapshots": 5
+  "max_snapshots": 5,
+  "max_weekly_snapshots": 8,
+  "max_size_drop_percent": 30
 }
 ```
 
@@ -152,6 +161,33 @@ Google Drive/
 
 ---
 
+## Configurações Avançadas, Overrides e Flags
+
+### Overrides de Nomes de Jogos (`custom_titles.json`)
+
+Para exibir nomes reais de jogos recém-lançados ou builds customizadas antes mesmo da lista pública do `titledb`, edite `sdmc:/config/gdrive-sync/custom_titles.json` (com prioridade máxima sobre o cache externo):
+
+```json
+{
+  "0100F43008C44000": "Pokémon Legends: Z-A",
+  "0100000000000001": "Pokémon Pokopia"
+}
+```
+
+Se um `Title ID` não constar em `custom_titles.json` nem em `titledb_cache.json`, os logs registram com segurança `Título Desconhecido [TITLE_ID]` sem interromper o backup.
+
+### Flags de Linha de Comando e Variáveis de Ambiente
+
+| Opção / Variável | Descrição | Padrão |
+| :--- | :--- | :--- |
+| `--force` / `GDRIVE_SYNC_FORCE=1` | Sobrepõe a trava anti-corrupção caso um save tenha diminuído legitimamente mais que `max_size_drop_percent`. | Desativado |
+| `--dry-run` / `GDRIVE_SYNC_DRY_RUN=1` | Simula a rotação de histórico registrando no log quais snapshots seriam mantidos (`recent_top5` / `weekly_snapshot`) ou enviados para a lixeira, sem alterar o Drive. | Desativado |
+| `max_snapshots` | Quantidade de backups recentes mantidos por `Title ID` (`0` = retenção ilimitada). | `5` |
+| `max_weekly_snapshots` / `GDRIVE_SYNC_MAX_WEEKLY_SNAPSHOTS` | Quantidade máxima de snapshots semanais ISO-8601 distintos preservados além dos 5 recentes. | `8` |
+| `max_size_drop_percent` / `GDRIVE_SYNC_MAX_SIZE_DROP_PERCENT` | Percentual máximo de redução de tamanho permitido antes do bloqueio preventivo contra save truncado/corrompido. | `30` |
+
+---
+
 ## Compilação do Código-Fonte
 
 ### Pré-requisitos
@@ -169,8 +205,11 @@ dkp-pacman -S switch-dev switch-curl switch-mbedtls switch-zlib
 git clone https://github.com/Lacas0010/switch-gdrive-cloud-save.git
 cd switch-gdrive-cloud-save
 
-# Compila o binário gdrive-sync.nro
+# Compila o binário release gdrive-sync.nro (otimizado com -O2 e símbolos removidos)
 make -C gui
+
+# Opcional: build com símbolos de depuração (-g) e mapa
+make -C gui DEBUG=1
 ```
 
 O arquivo compilado estará disponível em `gui/gdrive-sync.nro`.

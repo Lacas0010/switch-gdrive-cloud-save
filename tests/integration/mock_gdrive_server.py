@@ -28,6 +28,7 @@ class MockGDriveState:
         self.files: Dict[str, Dict[str, Any]] = {}
         self.resumable_sessions: Dict[str, Dict[str, Any]] = {}
         self.deleted_ids: List[str] = []
+        self.trashed_ids: List[str] = []
         self.request_log: List[Dict[str, Any]] = []
         self.put_call_count: int = 0
         self.inject_503_on_put_calls: Set[int] = set()
@@ -226,6 +227,11 @@ class _MockDriveHandler(http.server.BaseHTTPRequestHandler):
             q = qs.get("q", [""])[0]
             fields = qs.get("fields", [""])[0]
             order_by = qs.get("orderBy", [""])[0]
+            raw_ps = qs.get("pageSize", ["1000"])[0]
+            page_size = max(1, int(raw_ps)) if raw_ps.isdigit() else 1000
+            raw_pt = qs.get("pageToken", ["0"])[0]
+            offset = max(0, int(raw_pt)) if raw_pt.isdigit() else 0
+
             with self.state.lock:
                 items = [
                     rec for rec in self.state.files.values() if _filter_by_query(rec, q)
@@ -234,8 +240,12 @@ class _MockDriveHandler(http.server.BaseHTTPRequestHandler):
                     items.sort(key=lambda r: r["modifiedTime"], reverse=True)
                 elif "createdTime" in order_by:
                     items.sort(key=lambda r: r["createdTime"])
-                serialized = [_serialize_file(rec, fields) for rec in items]
-            self._send_json(200, {"files": serialized})
+                page_items = items[offset : offset + page_size]
+                serialized = [_serialize_file(rec, fields) for rec in page_items]
+                payload_resp: Dict[str, Any] = {"files": serialized}
+                if offset + page_size < len(items):
+                    payload_resp["nextPageToken"] = str(offset + page_size)
+            self._send_json(200, payload_resp)
             return
 
         if parsed.path.startswith("/drive/v3/files/"):
@@ -372,6 +382,8 @@ class _MockDriveHandler(http.server.BaseHTTPRequestHandler):
                 for key in ("name", "trashed"):
                     if key in patch:
                         rec[key] = patch[key]
+                if patch.get("trashed") is True and fid not in self.state.trashed_ids:
+                    self.state.trashed_ids.append(fid)
                 if "appProperties" in patch:
                     rec["appProperties"] = dict(patch["appProperties"])
                 rec["modifiedTime"] = self.state.next_timestamp()

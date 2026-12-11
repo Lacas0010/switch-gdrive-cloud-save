@@ -1,4 +1,5 @@
 #include "log.hpp"
+#include "title_resolver.hpp"
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -22,7 +23,25 @@ namespace Utils {
         MKDIR_P("sdmc:/config/gdrive-sync");
     }
 
+    static std::string sanitizeLogText(std::string_view sv) {
+        std::string clean;
+        clean.reserve(sv.size());
+        for (unsigned char c : sv) {
+            if (c < 0x20U || c == 0x7FU) {
+                if (clean.empty() || clean.back() != ' ') {
+                    clean.push_back(' ');
+                }
+            } else {
+                clean.push_back(static_cast<char>(c));
+            }
+        }
+        return clean;
+    }
+
     static void writeLogEntry(const char* filePath, std::string_view tag, uint64_t titleId, std::string_view message) {
+        std::string safeTag = sanitizeLogText(tag);
+        std::string safeMsg = sanitizeLogText(message);
+
         std::lock_guard<std::mutex> lock(s_logMutex);
         FILE* fp = std::fopen(filePath, "a");
         if (!fp) return;
@@ -40,17 +59,30 @@ namespace Utils {
                       ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
 
         if (titleId > 0) {
-            std::fprintf(fp, "[%s] [%.*s] [%016llX] %.*s\n",
-                         timeBuf, static_cast<int>(tag.size()), tag.data(),
-                         static_cast<unsigned long long>(titleId),
-                         static_cast<int>(message.size()), message.data());
+            std::string titleLabel = sanitizeLogText(TitleResolver::instance().formatTitleForLog(titleId));
+            std::fprintf(fp, "[%s] [%s] %s - %s\n",
+                         timeBuf, safeTag.c_str(),
+                         titleLabel.c_str(),
+                         safeMsg.c_str());
         } else {
-            std::fprintf(fp, "[%s] [%.*s] %.*s\n",
-                         timeBuf, static_cast<int>(tag.size()), tag.data(),
-                         static_cast<int>(message.size()), message.data());
+            std::fprintf(fp, "[%s] [%s] %s\n",
+                         timeBuf, safeTag.c_str(),
+                         safeMsg.c_str());
         }
 
         std::fclose(fp);
+    }
+
+    std::string Logger::formatTitleLogLine(std::string_view tag, uint64_t titleId, std::string_view message) {
+        std::string out = "[";
+        out.append(sanitizeLogText(tag));
+        out.append("] ");
+        if (titleId > 0) {
+            out.append(sanitizeLogText(TitleResolver::instance().formatTitleForLog(titleId)));
+            out.append(" - ");
+        }
+        out.append(sanitizeLogText(message));
+        return out;
     }
 
     void Logger::log(std::string_view tag, std::string_view message) {
