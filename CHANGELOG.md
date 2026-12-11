@@ -4,6 +4,19 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.4.1] - 2026-12-11
+
+### Security
+- **Proteção contra Zip Slip em `ZipUtil` (`isSafeArchiveEntryPath`, `resolveSafeExtractPath`):** Pré-validação fail-closed de todo o Diretório Central antes da criação de pastas/arquivos, rejeitando traversal (`..`, `.`), barras invertidas (`\`), bytes nulos, caminhos absolutos (`/`), prefixos de dispositivo (`sdmc:/`, `C:/`) e colisões de prefixo (`/dest` vs `/dest_evil`), com limpeza RAII de parciais e registro `[SECURITY]` em `sync.log` (coberto por `tests/unit/test_zip_slip.cpp`).
+- **Validação Criptográfica SHA-256 no Auto-Updater (Fail-Closed):** O workflow `.github/workflows/release.yml` passa a gerar e anexar `gdrive-sync.nro.sha256` (`sha256sum`) em cada release. O `Network::Updater` exige o asset `.sha256` (download limitado a 4 KB), verifica o hash SHA-256 em streaming (`Storage::Sha256` em blocos de 64 KB) junto à validação `NRO0`/tamanho e aborta removendo `.tmp` em qualquer divergência, corrupção ou ausência (coberto por `[updater][sha256]`).
+- **Documentação de Segurança & Uso Responsável (`README.md`):** Adicionada a seção *Segurança & Boas Práticas* detalhando armazenamento em texto plano no cartão SD (`config.json`), escopo restrito `drive.file`, revogação de acesso OAuth e recomendação de teste real + cópia paralela inicial via JKSV.
+
+### Fixed
+- **Gate de QA Estrito (`-Werror=format-truncation` no GCC Linux):** Eliminação na raiz de riscos de truncamento de buffers `snprintf` em `sync_intelligence.cpp`, `log.cpp`, `time_util.cpp`, `save_manager.cpp`, `sync_manifest.cpp`, `drive_client.cpp`, `updater.cpp`, `space_guard.cpp`, `screen_restore.cpp`, `screen_select.cpp` e `screen_main.cpp`, correção de `#ifdef __SWITCH__` em `texture_cache.cpp` (`-Werror=unused-function`), preservação correta dos caches de sessão em `DriveClient` e ativação permanente de `-O2 -Werror=format-truncation` em `tests/run_tests.py`.
+
+### Changed & Removed
+- **Faxina de Código Legado:** Removidos 30 arquivos mortos dos diretórios `source/` (11 arquivos do antigo sysmodule) e `gui/source/` (19 arquivos de UI legada); `Makefile` raiz atualizado para delegar diretamente a `gui/Makefile`, e `tests/unit/{Makefile,CMakeLists.txt}` alinhados para compilar diretamente contra `src/`.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

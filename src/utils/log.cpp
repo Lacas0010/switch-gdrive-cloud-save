@@ -1,5 +1,6 @@
 #include "log.hpp"
 #include "title_resolver.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -54,9 +55,15 @@ namespace Utils {
         gmtime_r(&now, &ti);
 #endif
 
-        char timeBuf[32];
+        char timeBuf[96];
+        const int year = std::clamp(ti.tm_year + 1900, 0, 9999);
+        const int mon  = std::clamp(ti.tm_mon + 1, 1, 12);
+        const int mday = std::clamp(ti.tm_mday, 1, 31);
+        const int hour = std::clamp(ti.tm_hour, 0, 23);
+        const int min  = std::clamp(ti.tm_min, 0, 59);
+        const int sec  = std::clamp(ti.tm_sec, 0, 60);
         std::snprintf(timeBuf, sizeof(timeBuf), "%04d-%02d-%02d %02d:%02d:%02d UTC",
-                      ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday, ti.tm_hour, ti.tm_min, ti.tm_sec);
+                      year, mon, mday, hour, min, sec);
 
         if (titleId > 0) {
             std::string titleLabel = sanitizeLogText(TitleResolver::instance().formatTitleForLog(titleId));

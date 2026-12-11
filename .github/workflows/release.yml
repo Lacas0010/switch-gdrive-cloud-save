@@ -50,7 +50,9 @@ jobs:
             exit 1
           fi
           cp gui/gdrive-sync.nro ./gdrive-sync.nro
-          ls -lh gdrive-sync.nro
+          sha256sum gdrive-sync.nro > gdrive-sync.nro.sha256
+          ls -lh gdrive-sync.nro gdrive-sync.nro.sha256
+          cat gdrive-sync.nro.sha256
 
       - name: Package SD Card Distribution (.zip)
         run: |
@@ -114,4 +116,5 @@ jobs:
           prerelease: false
           files: |
             gdrive-sync.nro
+            gdrive-sync.nro.sha256
             gdrive-sync-${{ steps.vars.outputs.tag_name }}.zip

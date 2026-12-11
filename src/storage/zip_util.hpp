@@ -21,11 +21,21 @@ namespace Storage {
             ProgressCallback onProgress = nullptr
         );
 
-        // Descompacta um arquivo ZIP para targetDir
+        // Descompacta um arquivo ZIP para targetDir com validação estrita anti-Zip Slip
         static bool unzipToDirectory(
             std::string_view zipPath,
             std::string_view targetDir,
             const std::atomic<bool>* cancelToken = nullptr
+        );
+
+        // Valida caminho de entrada de arquivo PKZIP contra path traversal (Zip Slip)
+        static bool isSafeArchiveEntryPath(std::string_view entryName) noexcept;
+
+        // Resolve e verifica contenção estrita do caminho de extração dentro de targetDir
+        static bool resolveSafeExtractPath(
+            std::string_view targetDir,
+            std::string_view entryName,
+            std::string& outSafePath
         );
 
         // Apaga recursivamente todos os arquivos e subpastas dentro de dirPath

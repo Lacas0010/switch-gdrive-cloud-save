@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "network/updater.hpp"
+#include "storage/sha256.hpp"
 #include "ui/font_renderer.hpp"
 #include <cstdio>
 #include <cstring>
@@ -115,6 +116,11 @@ TEST_CASE("Updater - Parser JSON de Releases do GitHub", "[updater][json]") {
       "name": "gdrive-sync.nro",
       "size": 1054000,
       "browser_download_url": "https://github.com/Lacas0010/switch-gdrive-cloud-save/releases/download/v0.3.0/gdrive-sync.nro"
+    },
+    {
+      "name": "gdrive-sync.nro.sha256",
+      "size": 84,
+      "browser_download_url": "https://github.com/Lacas0010/switch-gdrive-cloud-save/releases/download/v0.3.0/gdrive-sync.nro.sha256"
     }
   ],
   "body": "Atualiza\u00e7\u00e3o com Auto-Updater!\r\n- Suporte completo \"NRO0\""
@@ -126,6 +132,9 @@ TEST_CASE("Updater - Parser JSON de Releases do GitHub", "[updater][json]") {
         REQUIRE(rel.assetName == "gdrive-sync.nro");
         REQUIRE(rel.assetSize == 1054000ULL);
         REQUIRE(rel.downloadUrl == "https://github.com/Lacas0010/switch-gdrive-cloud-save/releases/download/v0.3.0/gdrive-sync.nro");
+        REQUIRE(rel.checksumAssetName == "gdrive-sync.nro.sha256");
+        REQUIRE(rel.checksumDownloadUrl == "https://github.com/Lacas0010/switch-gdrive-cloud-save/releases/download/v0.3.0/gdrive-sync.nro.sha256");
+        REQUIRE(rel.checksumAssetSize == 84ULL);
         REQUIRE(rel.releaseNotes.find("Atualização com Auto-Updater!") != std::string::npos);
         REQUIRE(rel.releaseNotes.find("\"NRO0\"") != std::string::npos);
     }
@@ -207,6 +216,66 @@ TEST_CASE("Updater - Validacao Estrita de Binario NRO0", "[updater][nro]") {
         REQUIRE_FALSE(Network::Updater::validateNroFile(truncatedNroSize, 80000ULL, err));
         std::remove(truncatedNroSize.c_str());
     }
+}
+
+TEST_CASE("Updater - Validacao Criptografica SHA-256 Fail-Closed", "[updater][sha256]") {
+    std::string dir = "tests_tmp_updater";
+    MKDIR_U(dir.c_str());
+
+    std::string path = dir + "/signed_app.nro";
+    auto bytes = buildFakeNro(131072ULL, 98304U, "NRO0");
+    writeBytesToFile(path, bytes);
+
+    std::string expectedHash = Storage::Sha256::hashBytesHex(bytes.data(), bytes.size());
+    std::string err;
+
+    SECTION("NRO0 valido e arquivo .sha256 padrao/uppercase/binario passam") {
+        std::string upperHash = expectedHash;
+        for (char& c : upperHash) {
+            if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+        }
+
+        REQUIRE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, expectedHash + "  gdrive-sync.nro\n", "gdrive-sync.nro", err));
+        REQUIRE(err.empty());
+
+        REQUIRE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, upperHash + " *gdrive-sync.nro\r\n", "gdrive-sync.nro", err));
+        REQUIRE(err.empty());
+    }
+
+    SECTION("Binario adulterado em 1 byte eh rejeitado mesmo com NRO0 valido") {
+        auto tampered = bytes;
+        tampered[bytes.size() / 2U] ^= 0x01U;
+        std::string tamperedPath = dir + "/tampered_app.nro";
+        writeBytesToFile(tamperedPath, tampered);
+
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            tamperedPath, 131072ULL, expectedHash + "  gdrive-sync.nro\n", "gdrive-sync.nro", err));
+        REQUIRE(err.find("SHA-256") != std::string::npos);
+        std::remove(tamperedPath.c_str());
+    }
+
+    SECTION("Checksum ausente, corrompido, HTML 404, nome divergente ou > 4 KB sao rejeitados (fail-closed)") {
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, "", "gdrive-sync.nro", err));
+        REQUIRE_FALSE(err.empty());
+
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, "not_a_valid_sha256  gdrive-sync.nro\n", "gdrive-sync.nro", err));
+
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, "<html>404 Not Found</html>", "gdrive-sync.nro", err));
+
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, expectedHash + "  other-binary.nro\n", "gdrive-sync.nro", err));
+
+        std::string oversized(Network::Updater::kMaxChecksumFileBytes + 32U, 'a');
+        REQUIRE_FALSE(Network::Updater::validateNroFileWithChecksum(
+            path, 131072ULL, oversized, "gdrive-sync.nro", err));
+    }
+
+    std::remove(path.c_str());
 }
 
 TEST_CASE("Updater - Substituicao Atomica, Rollback e Limpeza", "[updater][atomic]") {

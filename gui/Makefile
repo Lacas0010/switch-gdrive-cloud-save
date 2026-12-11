@@ -18,7 +18,7 @@ INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../s
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.4.0
+APP_VERSION     := 0.4.1
 
 DEBUG           ?= 0
 ifeq ($(DEBUG),1)

@@ -383,7 +383,7 @@ namespace UI {
         );
 
         // 5. Jogos Detectados
-        char countBuf[48];
+        char countBuf[64];
         if (m_detectedGames.size() == 1) {
             std::snprintf(countBuf, sizeof(countBuf), "1 título");
         } else {
@@ -497,7 +497,7 @@ namespace UI {
         int titleY = bounds.y + m_display.s(20);
         int innerW = bounds.w - 2 * padX;
 
-        char countLabel[48];
+        char countLabel[64];
         if (m_detectedGames.size() == 1) {
             std::snprintf(countLabel, sizeof(countLabel), "1 título no console");
         } else {
@@ -572,7 +572,7 @@ namespace UI {
 
             if (hasOverflow) {
                 size_t remaining = totalGames - iconCount;
-                char moreBuf[16];
+                char moreBuf[32];
                 std::snprintf(moreBuf, sizeof(moreBuf), "+%zu", remaining);
 
                 m_display.drawRoundedRect(curX, stripY, thumbSize, thumbSize, thumbRadius, Colors::CARD_DIMMED);

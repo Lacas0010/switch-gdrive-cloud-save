@@ -55,34 +55,24 @@ namespace Core {
             double threshold = std::clamp(in.maxSizeDropRatio, 0.0, 1.0);
             res.dropRatio = drop;
             if (drop > threshold) {
-                char msgBuf[256];
-                double dropPct = drop * 100.0;
-                double limitPct = threshold * 100.0;
+                const int dropTenths = static_cast<int>(std::clamp(drop * 1000.0 + 0.5, 0.0, 1000.0));
+                const int limitInt = static_cast<int>(std::clamp(threshold * 100.0 + 0.5, 0.0, 100.0));
+                std::string pctStr = std::to_string(dropTenths / 10) + "." + std::to_string(dropTenths % 10);
+                std::string bytesRange = std::to_string(static_cast<unsigned long long>(in.lastValidSizeBytes)) +
+                                         " -> " +
+                                         std::to_string(static_cast<unsigned long long>(in.localUncompressedBytes)) +
+                                         " bytes";
                 if (!in.forceUpload) {
-                    std::snprintf(
-                        msgBuf,
-                        sizeof(msgBuf),
-                        "ALERTA: Queda brusca de tamanho (%.1f%% menor: %llu -> %llu bytes, limite %.0f%%). Upload bloqueado; use --force se intencional.",
-                        dropPct,
-                        static_cast<unsigned long long>(in.lastValidSizeBytes),
-                        static_cast<unsigned long long>(in.localUncompressedBytes),
-                        limitPct
-                    );
                     res.decision = UploadGuardDecision::BLOCK_SIZE_DROP;
-                    res.reason = msgBuf;
+                    res.reason = "ALERTA: Queda brusca de tamanho (" + pctStr + "% menor: " + bytesRange +
+                                 ", limite " + std::to_string(limitInt) +
+                                 "%). Upload bloqueado; use --force se intencional.";
                     return res;
                 }
-                std::snprintf(
-                    msgBuf,
-                    sizeof(msgBuf),
-                    "Aviso: redução de tamanho de %.1f%% (%llu -> %llu bytes) permitida por --force.",
-                    dropPct,
-                    static_cast<unsigned long long>(in.lastValidSizeBytes),
-                    static_cast<unsigned long long>(in.localUncompressedBytes)
-                );
                 res.decision = UploadGuardDecision::ALLOW_UPLOAD;
                 res.sizeDropWarningForced = true;
-                res.reason = msgBuf;
+                res.reason = "Aviso: redução de tamanho de " + pctStr + "% (" + bytesRange +
+                             ") permitida por --force.";
                 return res;
             }
         }
@@ -217,10 +207,10 @@ namespace Core {
             return "0000-W00";
         }
 
-        int isoYear = thuTm.tm_year + 1900;
-        int isoWeek = (thuTm.tm_yday / 7) + 1;
+        int isoYear = std::clamp(thuTm.tm_year + 1900, 0, 9999);
+        int isoWeek = std::clamp((thuTm.tm_yday / 7) + 1, 1, 53);
 
-        char buf[16];
+        char buf[32];
         std::snprintf(buf, sizeof(buf), "%04d-W%02d", isoYear, isoWeek);
         return std::string(buf);
     }

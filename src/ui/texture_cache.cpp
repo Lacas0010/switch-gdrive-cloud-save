@@ -22,6 +22,7 @@
 namespace UI {
 
     namespace {
+#ifdef __SWITCH__
         // Verifica se uma string UTF-8 contém caracteres latinos/ASCII legíveis (evita fallback CJK indesejado)
         static bool hasReadableLatin(std::string_view s) {
             if (s.empty()) return false;
@@ -103,7 +104,6 @@ namespace UI {
             return out;
         }
 
-#ifdef __SWITCH__
         // Descomprime NACP comprimido (Horizon OS 19.x/20.x+, titles_data_format == 1 em offset 0x3215)
         // Bloco 0x0000..0x2FFF: u16 compSize (little-endian) + payload raw DEFLATE -> 0x6000 bytes (32 x NacpLanguageEntry)
         static bool decompressNacpLangEntries(const uint8_t* nacpRaw, std::vector<NacpLanguageEntry>& outEntries) {

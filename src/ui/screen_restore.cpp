@@ -182,17 +182,19 @@ namespace UI {
     }
 
     std::string ScreenRestore::formatSize(size_t bytes) {
-        char buf[32];
-        if (bytes == 0) {
+        if (bytes == 0U) {
             return "0 B";
-        } else if (bytes < 1024) {
-            std::snprintf(buf, sizeof(buf), "%zu B", bytes);
-        } else if (bytes < 1024 * 1024) {
-            std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
         }
-        return std::string(buf);
+        if (bytes < 1024U) {
+            return std::to_string(bytes) + " B";
+        }
+        if (bytes < 1024U * 1024U) {
+            const uint64_t tenths = (static_cast<uint64_t>(bytes) * 10ULL + 512ULL) / 1024ULL;
+            return std::to_string(tenths / 10ULL) + "." + std::to_string(tenths % 10ULL) + " KB";
+        }
+        const uint64_t hundredths = (static_cast<uint64_t>(bytes) * 100ULL + (512ULL * 1024ULL)) / (1024ULL * 1024ULL);
+        const uint64_t frac = hundredths % 100ULL;
+        return std::to_string(hundredths / 100ULL) + "." + (frac < 10ULL ? "0" : "") + std::to_string(frac) + " MB";
     }
 
     bool ScreenRestore::hasSelectedCandidate() const {
@@ -527,20 +529,17 @@ namespace UI {
 
                 std::string driveDate = Utils::TimeUtil::formatUtcDateTime(cand.driveFile.modifiedTime);
                 std::string driveSize = formatSize(cand.driveFile.size);
-                char driveLine[160];
-                std::snprintf(driveLine, sizeof(driveLine), "Nuvem (Drive):  %s   (%s)", driveDate.c_str(), driveSize.c_str());
+                std::string driveLine = "Nuvem (Drive):  " + driveDate + "   (" + driveSize + ")";
                 m_display.drawTextTruncated(textX, y + m_display.s(43), driveLine, m_display.s(14), metaMaxW, Colors::ACTION_CLOUD);
 
-                char localLine[160];
                 if (cand.hasLocalSave) {
                     std::string localDate = Utils::TimeUtil::formatUtcDateTime(cand.localModifiedTime);
                     std::string localSize = formatSize(cand.localSizeBytes);
-                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): %s   (%s)", localDate.c_str(), localSize.c_str());
+                    std::string localLine = "Local (Switch): " + localDate + "   (" + localSize + ")";
                     u32 localCol = (cand.driveFile.modifiedTime > cand.localModifiedTime) ? Colors::WARNING : Colors::SUCCESS_TEXT;
                     m_display.drawTextTruncated(textX, y + m_display.s(67), localLine, m_display.s(14), metaMaxW, localCol);
                 } else {
-                    std::snprintf(localLine, sizeof(localLine), "Local (Switch): Nenhum save local encontrado");
-                    m_display.drawTextTruncated(textX, y + m_display.s(67), localLine, m_display.s(14), metaMaxW, Colors::TEXT_MUTED);
+                    m_display.drawTextTruncated(textX, y + m_display.s(67), "Local (Switch): Nenhum save local encontrado", m_display.s(14), metaMaxW, Colors::TEXT_MUTED);
                 }
             }
 

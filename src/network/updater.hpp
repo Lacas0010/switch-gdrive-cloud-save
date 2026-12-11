@@ -23,6 +23,9 @@ namespace Network {
         std::string assetName;
         std::string downloadUrl;
         uint64_t assetSize = 0;
+        std::string checksumAssetName;
+        std::string checksumDownloadUrl;
+        uint64_t checksumAssetSize = 0;
         bool draft = false;
         bool prerelease = false;
         bool valid = false;
@@ -81,12 +84,32 @@ namespace Network {
         const std::string& getCurrentVersion() const noexcept { return m_currentVersion; }
 
         // Utilitários puros e testáveis
+        static constexpr size_t kMaxChecksumFileBytes = 4096U;
+
         static std::string resolveExecutablePath(const char* argv0);
         static SemVer parseSemVer(std::string_view versionStr) noexcept;
         static bool isNewerVersion(std::string_view currentVersion, std::string_view remoteVersion) noexcept;
         static ReleaseInfo parseGitHubReleaseJson(std::string_view json);
         static std::string formatReleaseNotes(std::string_view raw, size_t maxChars = 4096);
+        static bool parseSha256ChecksumText(
+            std::string_view content,
+            std::string_view expectedAssetName,
+            std::string& outSha256Hex
+        );
+        static bool computeFileSha256Streaming(
+            const std::string& filePath,
+            std::string& outSha256Hex,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
         static bool validateNroFile(const std::string& filePath, uint64_t expectedSize, std::string& outError);
+        static bool validateNroFileWithChecksum(
+            const std::string& filePath,
+            uint64_t expectedSize,
+            std::string_view checksumAssetContent,
+            std::string_view expectedAssetName,
+            std::string& outError,
+            const std::atomic<bool>* cancelToken = nullptr
+        );
         static bool atomicReplaceFile(const std::string& targetPath, const std::string& tmpPath, std::string& outError);
         static void cleanupOrphanArtifacts(const std::string& targetNroPath);
         static std::string formatByteSize(uint64_t bytes);

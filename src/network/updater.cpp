@@ -1,12 +1,14 @@
 #include "updater.hpp"
 #include "curl_session.hpp"
 #include "../core/safety_guards.hpp"
+#include "../storage/sha256.hpp"
 #include "../utils/log.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <vector>
 
 namespace Network {
 
@@ -393,18 +395,23 @@ namespace Network {
             uint64_t size = 0;
         };
 
-        void parseAssetsArray(std::string_view json, size_t& pos, ParsedAsset& outBestAsset) {
+        void parseAssetsArray(
+            std::string_view json,
+            size_t& pos,
+            ParsedAsset& outBestAsset,
+            ParsedAsset& outChecksumAsset
+        ) {
             if (!skipJsonWhitespace(json, pos) || json[pos] != '[') {
                 skipJsonValue(json, pos);
                 return;
             }
             ++pos;
 
-            bool hasPreferredExact = false;
+            std::vector<ParsedAsset> parsedAssets;
             while (skipJsonWhitespace(json, pos)) {
                 if (json[pos] == ']') {
                     ++pos;
-                    return;
+                    break;
                 }
                 if (json[pos] == ',') {
                     ++pos;
@@ -443,11 +450,28 @@ namespace Network {
                     }
                 }
 
-                if (!current.name.empty() && !current.url.empty() && endsWithIgnoreCase(current.name, ".nro")) {
-                    bool isExactMatch = equalsIgnoreCase(current.name, "gdrive-sync.nro");
+                if (!current.name.empty() && !current.url.empty()) {
+                    parsedAssets.push_back(std::move(current));
+                }
+            }
+
+            bool hasPreferredExact = false;
+            for (const auto& asset : parsedAssets) {
+                if (endsWithIgnoreCase(asset.name, ".nro")) {
+                    bool isExactMatch = equalsIgnoreCase(asset.name, "gdrive-sync.nro");
                     if (isExactMatch || (!hasPreferredExact && outBestAsset.url.empty())) {
-                        outBestAsset = std::move(current);
+                        outBestAsset = asset;
                         if (isExactMatch) hasPreferredExact = true;
+                    }
+                }
+            }
+
+            if (!outBestAsset.name.empty()) {
+                const std::string expectedChecksumName = outBestAsset.name + ".sha256";
+                for (const auto& asset : parsedAssets) {
+                    if (equalsIgnoreCase(asset.name, expectedChecksumName)) {
+                        outChecksumAsset = asset;
+                        break;
                     }
                 }
             }
@@ -492,6 +516,24 @@ namespace Network {
             auto* s = static_cast<std::string*>(userp);
             if (s && contents && total > 0) {
                 s->append(static_cast<const char*>(contents), total);
+            }
+            return total;
+        }
+
+        struct BoundedStringTarget {
+            std::string* data = nullptr;
+            size_t maxBytes = Updater::kMaxChecksumFileBytes;
+        };
+
+        size_t updaterBoundedStringWriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
+            const size_t total = size * nmemb;
+            auto* target = static_cast<BoundedStringTarget*>(userp);
+            if (!target || !target->data) return 0;
+            if (target->data->size() + total > target->maxBytes) {
+                return 0;
+            }
+            if (contents && total > 0) {
+                target->data->append(static_cast<const char*>(contents), total);
             }
             return total;
         }
@@ -721,6 +763,64 @@ namespace Network {
         });
 
 #if defined(HAS_LIBCURL_HEADER) && !defined(UPDATER_NO_CURL)
+        if (release.checksumDownloadUrl.empty()) {
+            const std::string err = "Asset de checksum SHA-256 (" + release.assetName + ".sha256) ausente na release.";
+            Utils::Logger::log("UPDATER", err.c_str());
+            setState(UpdateState::FAILED, "Checksum SHA-256 ausente na release.", err);
+            return;
+        }
+        if (release.checksumAssetSize > kMaxChecksumFileBytes) {
+            const std::string err = "Arquivo de checksum SHA-256 excede o limite de segurança (4 KB).";
+            Utils::Logger::log("UPDATER", err.c_str());
+            setState(UpdateState::FAILED, "Arquivo .sha256 inválido.", err);
+            return;
+        }
+
+        std::string checksumContent;
+        {
+            setState(UpdateState::DOWNLOADING, "Baixando assinatura SHA-256...");
+            Core::UniqueCurl curlSha(curl_easy_init());
+            if (!curlSha) {
+                setState(UpdateState::FAILED, "Erro ao inicializar download.", "Falha ao inicializar libcurl.");
+                return;
+            }
+
+            std::string userAgent = "gdrive-sync/" + m_currentVersion;
+            UpdaterCurlContext shaCurlCtx;
+            shaCurlCtx.cancelToken = &m_cancelRequested;
+
+            BoundedStringTarget boundedDst{&checksumContent, kMaxChecksumFileBytes};
+            curl_easy_setopt(curlSha.get(), CURLOPT_URL, release.checksumDownloadUrl.c_str());
+            curl_easy_setopt(curlSha.get(), CURLOPT_WRITEFUNCTION, updaterBoundedStringWriteCallback);
+            curl_easy_setopt(curlSha.get(), CURLOPT_WRITEDATA, &boundedDst);
+            configureCurlCommon(curlSha.get(), userAgent, &shaCurlCtx);
+
+            CURLcode shaRes = curl_easy_perform(curlSha.get());
+            long shaHttpCode = 0;
+            curl_easy_getinfo(curlSha.get(), CURLINFO_RESPONSE_CODE, &shaHttpCode);
+
+            if (m_cancelRequested.load(std::memory_order_relaxed)) {
+                setState(UpdateState::CANCELLED, "Atualização cancelada pelo usuário.");
+                return;
+            }
+            if (shaRes != CURLE_OK || shaHttpCode < 200 || shaHttpCode >= 300 || checksumContent.empty()) {
+                char errBuf[128];
+                std::snprintf(errBuf, sizeof(errBuf), "Falha ao baixar checksum SHA-256 (HTTP %ld, curl %d).",
+                              shaHttpCode, static_cast<int>(shaRes));
+                Utils::Logger::log("UPDATER", errBuf);
+                setState(UpdateState::FAILED, "Erro ao baixar checksum SHA-256.", errBuf);
+                return;
+            }
+
+            std::string preParsedSha;
+            if (!parseSha256ChecksumText(checksumContent, release.assetName, preParsedSha)) {
+                const std::string err = "Arquivo de checksum SHA-256 malformado ou inválido.";
+                Utils::Logger::log("UPDATER", err.c_str());
+                setState(UpdateState::FAILED, "Checksum SHA-256 inválido.", err);
+                return;
+            }
+        }
+
         std::string tmpPath = m_targetNroPath + ".tmp";
         std::remove(tmpPath.c_str());
 
@@ -775,11 +875,22 @@ namespace Network {
             }
         }
 
-        setState(UpdateState::VALIDATING, "Validando pacote NRO...");
+        setState(UpdateState::VALIDATING, "Validando pacote NRO e SHA-256...");
         std::string valErr;
-        if (!validateNroFile(tmpPath, release.assetSize, valErr)) {
+        if (!validateNroFileWithChecksum(
+                tmpPath,
+                release.assetSize,
+                checksumContent,
+                release.assetName,
+                valErr,
+                &m_cancelRequested
+            )) {
             std::remove(tmpPath.c_str());
-            Utils::Logger::log("UPDATER", ("Validação NRO0 falhou: " + valErr).c_str());
+            if (m_cancelRequested.load(std::memory_order_relaxed)) {
+                setState(UpdateState::CANCELLED, "Atualização cancelada pelo usuário.");
+                return;
+            }
+            Utils::Logger::log("UPDATER", ("Validação NRO0/SHA-256 falhou: " + valErr).c_str());
             setState(UpdateState::FAILED, "Arquivo baixado inválido.", valErr);
             return;
         }
@@ -894,6 +1005,7 @@ namespace Network {
         ++pos;
 
         ParsedAsset bestAsset;
+        ParsedAsset checksumAsset;
         while (skipJsonWhitespace(json, pos)) {
             if (json[pos] == '}') {
                 break;
@@ -922,7 +1034,7 @@ namespace Network {
             } else if (key == "prerelease") {
                 parseJsonBool(json, pos, info.prerelease);
             } else if (key == "assets" && json[pos] == '[') {
-                parseAssetsArray(json, pos, bestAsset);
+                parseAssetsArray(json, pos, bestAsset, checksumAsset);
             } else {
                 if (!skipJsonValue(json, pos)) break;
             }
@@ -931,6 +1043,9 @@ namespace Network {
         info.assetName = std::move(bestAsset.name);
         info.downloadUrl = std::move(bestAsset.url);
         info.assetSize = bestAsset.size;
+        info.checksumAssetName = std::move(checksumAsset.name);
+        info.checksumDownloadUrl = std::move(checksumAsset.url);
+        info.checksumAssetSize = checksumAsset.size;
 
         info.valid = !info.draft &&
                      !info.prerelease &&
@@ -1084,6 +1199,155 @@ namespace Network {
         return true;
     }
 
+    bool Updater::parseSha256ChecksumText(
+        std::string_view content,
+        std::string_view expectedAssetName,
+        std::string& outSha256Hex
+    ) {
+        outSha256Hex.clear();
+        if (content.empty() || content.size() > kMaxChecksumFileBytes) {
+            return false;
+        }
+
+        auto basenameOf = [](std::string_view path) noexcept -> std::string_view {
+            size_t slash = path.find_last_of("/\\");
+            return (slash == std::string_view::npos) ? path : path.substr(slash + 1U);
+        };
+
+        const std::string_view expectedBase = basenameOf(expectedAssetName);
+        std::string matchedHash;
+        std::string bareHash;
+        bool sawFilenameMismatch = false;
+
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t nl = content.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos)
+                ? content.substr(pos)
+                : content.substr(pos, nl - pos);
+            pos = (nl == std::string_view::npos) ? content.size() : (nl + 1U);
+
+            line = trimSpaces(line);
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+
+            size_t ws = 0;
+            while (ws < line.size() && !std::isspace(static_cast<unsigned char>(line[ws]))) {
+                ++ws;
+            }
+            std::string_view digestToken = line.substr(0, ws);
+            if (!Storage::Sha256::isValidSha256Hex(digestToken)) {
+                return false;
+            }
+
+            std::string normalizedDigest = Storage::Sha256::normalizeHexLower(digestToken);
+            std::string_view rest = trimSpaces(line.substr(ws));
+            if (!rest.empty() && rest.front() == '*') {
+                rest.remove_prefix(1U);
+                rest = trimSpaces(rest);
+            }
+
+            if (rest.empty()) {
+                if (bareHash.empty()) {
+                    bareHash = std::move(normalizedDigest);
+                }
+            } else {
+                std::string_view entryBase = basenameOf(rest);
+                if (expectedAssetName.empty() ||
+                    equalsIgnoreCase(rest, expectedAssetName) ||
+                    equalsIgnoreCase(entryBase, expectedBase)) {
+                    matchedHash = std::move(normalizedDigest);
+                } else {
+                    sawFilenameMismatch = true;
+                }
+            }
+        }
+
+        if (!matchedHash.empty()) {
+            outSha256Hex = std::move(matchedHash);
+            return true;
+        }
+        if (sawFilenameMismatch) {
+            return false;
+        }
+        if (!bareHash.empty()) {
+            outSha256Hex = std::move(bareHash);
+            return true;
+        }
+        return false;
+    }
+
+    bool Updater::computeFileSha256Streaming(
+        const std::string& filePath,
+        std::string& outSha256Hex,
+        const std::atomic<bool>* cancelToken
+    ) {
+        outSha256Hex.clear();
+        Core::UniqueFile fp = Core::openFile(filePath.c_str(), "rb");
+        if (!fp) {
+            return false;
+        }
+
+        constexpr size_t kChunkSize = 64U * 1024U;
+        std::vector<unsigned char> buffer(kChunkSize);
+        Storage::Sha256 sha;
+
+        size_t bytesRead = 0;
+        while ((bytesRead = std::fread(buffer.data(), 1, kChunkSize, fp.get())) > 0) {
+            if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                return false;
+            }
+            sha.update(buffer.data(), bytesRead);
+        }
+        if (std::ferror(fp.get())) {
+            return false;
+        }
+
+        outSha256Hex = sha.finalizeHex();
+        return (outSha256Hex.size() == 64U);
+    }
+
+    bool Updater::validateNroFileWithChecksum(
+        const std::string& filePath,
+        uint64_t expectedSize,
+        std::string_view checksumAssetContent,
+        std::string_view expectedAssetName,
+        std::string& outError,
+        const std::atomic<bool>* cancelToken
+    ) {
+        if (!validateNroFile(filePath, expectedSize, outError)) {
+            return false;
+        }
+
+        if (checksumAssetContent.empty()) {
+            outError = "Arquivo de checksum SHA-256 ausente na release; atualização bloqueada por segurança.";
+            return false;
+        }
+
+        std::string expectedHash;
+        if (!parseSha256ChecksumText(checksumAssetContent, expectedAssetName, expectedHash)) {
+            outError = "Arquivo de checksum SHA-256 corrompido ou formato inválido.";
+            return false;
+        }
+
+        std::string actualHash;
+        if (!computeFileSha256Streaming(filePath, actualHash, cancelToken)) {
+            outError = (cancelToken && cancelToken->load(std::memory_order_relaxed))
+                ? "Validação cancelada pelo usuário."
+                : "Falha ao calcular SHA-256 do pacote .nro baixado.";
+            return false;
+        }
+
+        if (actualHash != expectedHash) {
+            outError = "Falha de integridade criptográfica: checksum SHA-256 do binário .nro não confere.";
+            return false;
+        }
+
+        outError.clear();
+        return true;
+    }
+
     bool Updater::atomicReplaceFile(const std::string& targetPath, const std::string& tmpPath, std::string& outError) {
         outError.clear();
         if (targetPath.empty() || tmpPath.empty()) {
@@ -1126,19 +1390,15 @@ namespace Network {
     }
 
     std::string Updater::formatByteSize(uint64_t bytes) {
-        char buf[32];
         if (bytes < 1024ULL) {
-            std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
-        } else if (bytes < 1024ULL * 1024ULL) {
-            double kb = static_cast<double>(bytes) / 1024.0;
-            std::snprintf(buf, sizeof(buf), "%.1f KB", kb);
-        } else {
-            double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
-            std::snprintf(buf, sizeof(buf), "%.1f MB", mb);
+            return std::to_string(static_cast<unsigned long long>(bytes)) + " B";
         }
-        std::string res(buf);
-        std::replace(res.begin(), res.end(), '.', ',');
-        return res;
+        if (bytes < 1024ULL * 1024ULL) {
+            const uint64_t tenths = (bytes * 10ULL + 512ULL) / 1024ULL;
+            return std::to_string(tenths / 10ULL) + "," + std::to_string(tenths % 10ULL) + " KB";
+        }
+        const uint64_t tenths = (bytes * 10ULL + 524288ULL) / (1024ULL * 1024ULL);
+        return std::to_string(tenths / 10ULL) + "," + std::to_string(tenths % 10ULL) + " MB";
     }
 
 } // namespace Network

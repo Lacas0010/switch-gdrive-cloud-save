@@ -1,5 +1,6 @@
 #include "zip_util.hpp"
 #include "sha256.hpp"
+#include "../utils/log.hpp"
 #include <cstdio>
 #include <cstring>
 #include <cstddef>
@@ -428,6 +429,105 @@ bool ZipUtil::zipDirectory(
     return true;
 }
 
+bool ZipUtil::isSafeArchiveEntryPath(std::string_view entryName) noexcept {
+    if (entryName.empty()) {
+        return false;
+    }
+    if (entryName.front() == '/') {
+        return false;
+    }
+
+    for (unsigned char ch : entryName) {
+        if (ch < 0x20U || ch == '\\' || ch == ':') {
+            return false;
+        }
+    }
+
+    // Remove no máximo uma barra final legítima para entradas de diretório
+    std::string_view trimmed = entryName;
+    if (trimmed.back() == '/') {
+        trimmed.remove_suffix(1U);
+        if (trimmed.empty()) {
+            return false;
+        }
+    }
+
+    size_t segmentCount = 0;
+    size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        size_t slash = trimmed.find('/', pos);
+        std::string_view seg = (slash == std::string_view::npos)
+            ? trimmed.substr(pos)
+            : trimmed.substr(pos, slash - pos);
+
+        // Rejeita barras duplas, barras finais extras, "." e ".."
+        if (seg.empty() || seg == "." || seg == "..") {
+            return false;
+        }
+        ++segmentCount;
+
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1U;
+        if (pos == trimmed.size()) {
+            return false;
+        }
+    }
+
+    return segmentCount > 0U;
+}
+
+bool ZipUtil::resolveSafeExtractPath(
+    std::string_view targetDir,
+    std::string_view entryName,
+    std::string& outSafePath
+) {
+    outSafePath.clear();
+    if (!isSafeArchiveEntryPath(entryName)) {
+        return false;
+    }
+
+    std::string normalizedBase(targetDir);
+    for (char& ch : normalizedBase) {
+        if (ch == '\\') {
+            ch = '/';
+        }
+    }
+    if (normalizedBase.empty()) {
+        normalizedBase = "./";
+    }
+    while (normalizedBase.size() > 1U &&
+           normalizedBase.back() == '/' &&
+           normalizedBase[normalizedBase.size() - 2U] == '/') {
+        // Preserva "save:/" ou "C:/", removendo apenas barras finais redundantes
+        if (normalizedBase.size() >= 3U && normalizedBase[normalizedBase.size() - 3U] == ':') {
+            break;
+        }
+        normalizedBase.pop_back();
+    }
+    if (normalizedBase.back() != '/') {
+        normalizedBase.push_back('/');
+    }
+
+    std::string candidate = normalizedBase;
+    candidate.append(entryName.data(), entryName.size());
+
+    // Contenção estrita por prefixo terminando em '/' (evita colisão "/dest" vs "/dest_evil")
+    if (candidate.size() <= normalizedBase.size() ||
+        candidate.compare(0U, normalizedBase.size(), normalizedBase) != 0) {
+        return false;
+    }
+
+    std::string_view relPart(candidate.data() + normalizedBase.size(), candidate.size() - normalizedBase.size());
+    if (relPart.find('\\') != std::string_view::npos || relPart.find(':') != std::string_view::npos) {
+        return false;
+    }
+
+    outSafePath = std::move(candidate);
+    return true;
+}
+
 bool ZipUtil::unzipToDirectory(
     std::string_view zipPath,
     std::string_view targetDir,
@@ -437,7 +537,7 @@ bool ZipUtil::unzipToDirectory(
     auto fp = Core::openFile(zipPathStr.c_str(), "rb");
     if (!fp) return false;
 
-    std::fseek(fp.get(), 0, SEEK_END);
+    if (std::fseek(fp.get(), 0, SEEK_END) != 0) return false;
     long fileSize = std::ftell(fp.get());
     if (fileSize < static_cast<long>(sizeof(EndOfCentralDir))) {
         return false;
@@ -445,7 +545,7 @@ bool ZipUtil::unzipToDirectory(
 
     long searchLen = std::min(fileSize, 65536L + static_cast<long>(sizeof(EndOfCentralDir)));
     long searchStart = fileSize - searchLen;
-    std::fseek(fp.get(), searchStart, SEEK_SET);
+    if (std::fseek(fp.get(), searchStart, SEEK_SET) != 0) return false;
 
     std::vector<unsigned char> searchBuf(static_cast<size_t>(searchLen));
     if (std::fread(searchBuf.data(), 1, static_cast<size_t>(searchLen), fp.get()) != static_cast<size_t>(searchLen)) {
@@ -454,8 +554,9 @@ bool ZipUtil::unzipToDirectory(
 
     long eocdOffset = -1;
     for (long i = searchLen - static_cast<long>(sizeof(EndOfCentralDir)); i >= 0; --i) {
-        uint32_t sig = *reinterpret_cast<uint32_t*>(&searchBuf[static_cast<size_t>(i)]);
-        if (sig == 0x06054b50) {
+        uint32_t sig = 0;
+        std::memcpy(&sig, &searchBuf[static_cast<size_t>(i)], sizeof(uint32_t));
+        if (sig == 0x06054b50U) {
             eocdOffset = searchStart + i;
             break;
         }
@@ -465,19 +566,59 @@ bool ZipUtil::unzipToDirectory(
         return false;
     }
 
-    std::fseek(fp.get(), eocdOffset, SEEK_SET);
+    if (std::fseek(fp.get(), eocdOffset, SEEK_SET) != 0) return false;
     EndOfCentralDir eocd{};
     if (std::fread(&eocd, sizeof(EndOfCentralDir), 1, fp.get()) != 1) {
         return false;
     }
+    if (static_cast<uint64_t>(eocd.cd_offset) >= static_cast<uint64_t>(fileSize)) {
+        return false;
+    }
 
-    std::string baseOut(targetDir);
-    if (baseOut.empty()) baseOut = "./";
-    if (baseOut.back() != '/') baseOut += '/';
+    // Passo 1 (Pré-validação fail-closed): valida TODAS as entradas antes de criar pastas ou abrir arquivos
+    if (std::fseek(fp.get(), static_cast<long>(eocd.cd_offset), SEEK_SET) != 0) return false;
+    for (uint16_t i = 0; i < eocd.total_records; ++i) {
+        if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+            return false;
+        }
+        CentralHeader ch{};
+        if (std::fread(&ch, sizeof(CentralHeader), 1, fp.get()) != 1 || ch.signature != 0x02014b50U) {
+            return false;
+        }
+        std::string filename(ch.filename_len, '\0');
+        if (ch.filename_len > 0 && std::fread(filename.data(), 1, ch.filename_len, fp.get()) != ch.filename_len) {
+            return false;
+        }
+        if (ch.extra_len > 0 && std::fseek(fp.get(), ch.extra_len, SEEK_CUR) != 0) {
+            return false;
+        }
+        if (ch.comment_len > 0 && std::fseek(fp.get(), ch.comment_len, SEEK_CUR) != 0) {
+            return false;
+        }
 
-    std::fseek(fp.get(), static_cast<long>(eocd.cd_offset), SEEK_SET);
+        std::string safeCheck;
+        if (!resolveSafeExtractPath(targetDir, filename, safeCheck)) {
+            Utils::Logger::log("SECURITY", "Extração ZIP bloqueada (Zip Slip / caminho inseguro): " + filename);
+            return false;
+        }
+    }
+
+    // Passo 2: Extração segura em disco com limpeza automática de parciais se falhar ou cancelar
+    if (std::fseek(fp.get(), static_cast<long>(eocd.cd_offset), SEEK_SET) != 0) return false;
     std::vector<unsigned char> inBuffer(STREAM_BUFFER_SIZE);
     std::vector<unsigned char> outBuffer(STREAM_BUFFER_SIZE);
+    std::vector<std::string> createdFiles;
+    Core::UniqueFile outFp;
+    bool completed = false;
+
+    auto extractCleanupGuard = Core::makeScopeGuard([&]() {
+        if (!completed) {
+            outFp.reset();
+            for (const auto& f : createdFiles) {
+                std::remove(f.c_str());
+            }
+        }
+    });
 
     for (uint16_t i = 0; i < eocd.total_records; ++i) {
         if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
@@ -485,24 +626,30 @@ bool ZipUtil::unzipToDirectory(
         }
 
         CentralHeader ch{};
-        if (std::fread(&ch, sizeof(CentralHeader), 1, fp.get()) != 1 || ch.signature != 0x02014b50) {
+        if (std::fread(&ch, sizeof(CentralHeader), 1, fp.get()) != 1 || ch.signature != 0x02014b50U) {
             return false;
         }
 
         std::string filename(ch.filename_len, '\0');
-        if (std::fread(&filename[0], 1, ch.filename_len, fp.get()) != ch.filename_len) {
+        if (ch.filename_len > 0 && std::fread(filename.data(), 1, ch.filename_len, fp.get()) != ch.filename_len) {
             return false;
         }
 
-        if (ch.extra_len > 0) std::fseek(fp.get(), ch.extra_len, SEEK_CUR);
-        if (ch.comment_len > 0) std::fseek(fp.get(), ch.comment_len, SEEK_CUR);
+        if (ch.extra_len > 0 && std::fseek(fp.get(), ch.extra_len, SEEK_CUR) != 0) return false;
+        if (ch.comment_len > 0 && std::fseek(fp.get(), ch.comment_len, SEEK_CUR) != 0) return false;
 
         long nextCdPos = std::ftell(fp.get());
-        std::string fullOut = baseOut + filename;
+        if (nextCdPos < 0) return false;
+
+        std::string fullOut;
+        if (!resolveSafeExtractPath(targetDir, filename, fullOut)) {
+            Utils::Logger::log("SECURITY", "Extração ZIP bloqueada (Zip Slip / caminho inseguro): " + filename);
+            return false;
+        }
 
         if (filename.back() == '/') {
             mkdirs(fullOut);
-            std::fseek(fp.get(), nextCdPos, SEEK_SET);
+            if (std::fseek(fp.get(), nextCdPos, SEEK_SET) != 0) return false;
             continue;
         }
 
@@ -511,27 +658,39 @@ bool ZipUtil::unzipToDirectory(
             mkdirs(fullOut.substr(0, lastSlash));
         }
 
-        std::fseek(fp.get(), static_cast<long>(ch.local_header_offset), SEEK_SET);
+        if (static_cast<uint64_t>(ch.local_header_offset) + sizeof(LocalHeader) > static_cast<uint64_t>(fileSize)) {
+            return false;
+        }
+        if (std::fseek(fp.get(), static_cast<long>(ch.local_header_offset), SEEK_SET) != 0) return false;
         LocalHeader lh{};
-        if (std::fread(&lh, sizeof(LocalHeader), 1, fp.get()) != 1 || lh.signature != 0x04034b50) {
+        if (std::fread(&lh, sizeof(LocalHeader), 1, fp.get()) != 1 || lh.signature != 0x04034b50U) {
             return false;
         }
 
-        std::fseek(fp.get(), lh.filename_len + lh.extra_len, SEEK_CUR);
-
-        auto outFp = Core::openFile(fullOut.c_str(), "wb");
-        if (!outFp) {
-            std::fseek(fp.get(), nextCdPos, SEEK_SET);
-            continue;
+        if (std::fseek(fp.get(), static_cast<long>(lh.filename_len) + static_cast<long>(lh.extra_len), SEEK_CUR) != 0) {
+            return false;
         }
+
+        outFp = Core::openFile(fullOut.c_str(), "wb");
+        if (!outFp) {
+            return false;
+        }
+        createdFiles.push_back(fullOut);
 
         if (ch.method == 0) { // Store
             size_t remaining = ch.uncompressed_size;
             while (remaining > 0) {
+                if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                    return false;
+                }
                 size_t toRead = std::min(remaining, STREAM_BUFFER_SIZE);
                 size_t r = std::fread(inBuffer.data(), 1, toRead, fp.get());
-                if (r == 0) break;
-                std::fwrite(inBuffer.data(), 1, r, outFp.get());
+                if (r == 0) {
+                    return false;
+                }
+                if (std::fwrite(inBuffer.data(), 1, r, outFp.get()) != r) {
+                    return false;
+                }
                 remaining -= r;
             }
         } else if (ch.method == 8) { // Deflate
@@ -539,13 +698,21 @@ bool ZipUtil::unzipToDirectory(
             if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
                 return false;
             }
+            auto inflateGuard = Core::makeScopeGuard([&strm]() {
+                inflateEnd(&strm);
+            });
 
             size_t remainingComp = ch.compressed_size;
             int ret = Z_OK;
             while (remainingComp > 0 && ret != Z_STREAM_END) {
+                if (cancelToken && cancelToken->load(std::memory_order_relaxed)) {
+                    return false;
+                }
                 size_t toRead = std::min(remainingComp, STREAM_BUFFER_SIZE);
                 size_t r = std::fread(inBuffer.data(), 1, toRead, fp.get());
-                if (r == 0) break;
+                if (r == 0) {
+                    return false;
+                }
                 remainingComp -= r;
 
                 strm.avail_in = static_cast<uInt>(r);
@@ -555,23 +722,33 @@ bool ZipUtil::unzipToDirectory(
                     strm.avail_out = static_cast<uInt>(STREAM_BUFFER_SIZE);
                     strm.next_out = outBuffer.data();
                     ret = inflate(&strm, Z_NO_FLUSH);
+                    if (ret == Z_STREAM_ERROR || ret == Z_NEED_DICT || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+                        return false;
+                    }
                     size_t have = STREAM_BUFFER_SIZE - strm.avail_out;
                     if (have > 0) {
-                        std::fwrite(outBuffer.data(), 1, have, outFp.get());
+                        if (std::fwrite(outBuffer.data(), 1, have, outFp.get()) != have) {
+                            return false;
+                        }
                     }
                 } while (strm.avail_out == 0 && ret != Z_STREAM_END);
             }
-            inflateEnd(&strm);
 
-            if (ret != Z_STREAM_END && ret != Z_OK) {
-                return false; // Falha de descompressao / stream truncado
+            if (ch.uncompressed_size > 0 && ret != Z_STREAM_END) {
+                return false;
             }
+        } else {
+            return false;
         }
 
+        if (std::fflush(outFp.get()) != 0 || std::ferror(outFp.get())) {
+            return false;
+        }
         outFp.reset();
-        std::fseek(fp.get(), nextCdPos, SEEK_SET);
+        if (std::fseek(fp.get(), nextCdPos, SEEK_SET) != 0) return false;
     }
 
+    completed = true;
     return true;
 }
 
@@ -871,6 +1048,10 @@ bool ZipUtil::verifyZipIntegrity(
         std::string filename(ch.filename_len, '\0');
         if (ch.filename_len > 0 && std::fread(filename.data(), 1, ch.filename_len, fp.get()) != ch.filename_len) {
             if (outError) *outError = "Nome de arquivo truncado no diretório central PKZIP.";
+            return false;
+        }
+        if (!isSafeArchiveEntryPath(filename)) {
+            if (outError) *outError = "Caminho inseguro detectado no arquivo ZIP (Zip Slip): " + filename;
             return false;
         }
 

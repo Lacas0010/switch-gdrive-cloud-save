@@ -25,6 +25,7 @@ STRICT_CXX_FLAGS = [
     "-fno-rtti",
     "-fno-exceptions",
     "-Werror",
+    "-Werror=format-truncation",
 ]
 
 
@@ -114,6 +115,7 @@ def run_stage1_strict_syntax(cxx: str, repo_root: str) -> bool:
     cmd = [
         cxx,
         *STRICT_CXX_FLAGS,
+        "-O2",
         f"-I{src_dir}",
         *extra_inc,
         "-fsyntax-only",
@@ -179,7 +181,7 @@ def run_catch2_target(
         return run_res.returncode == 0
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest", "tests_tmp_stage1_zip", "tests_tmp_stage1_manifest", "tests_tmp_stage3", "tests_tmp_optimizations"):
+        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest", "tests_tmp_stage1_zip", "tests_tmp_stage1_manifest", "tests_tmp_stage3", "tests_tmp_optimizations", "tests_tmp_zipslip"):
             for base in (repo_root, unit_dir):
                 p = os.path.join(base, leftover)
                 if os.path.exists(p):
@@ -207,6 +209,7 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(unit_dir, "test_stage2_retention.cpp"),
         os.path.join(unit_dir, "test_stage3_title_resolver.cpp"),
         os.path.join(unit_dir, "test_optimizations.cpp"),
+        os.path.join(unit_dir, "test_zip_slip.cpp"),
         os.path.join(src_dir, "core", "safety_guards.cpp"),
         os.path.join(src_dir, "core", "sync_intelligence.cpp"),
         os.path.join(src_dir, "storage", "save_manager.cpp"),

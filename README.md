@@ -3,7 +3,7 @@
 Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switch no Google Drive.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.0-34A853?style=flat-square" alt="Versão v0.4.0" />
+  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.1-34A853?style=flat-square" alt="Versão v0.4.1" />
   <img src="https://img.shields.io/badge/Plataforma-Nintendo%20Switch-E60012?style=flat-square" alt="Nintendo Switch" />
   <img src="https://img.shields.io/badge/CFW-Atmosph%C3%A8re%201.7%2B-00D2FF?style=flat-square" alt="Atmosphere" />
   <img src="https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0-blue?style=flat-square" alt="Licença GPL-3.0" />
@@ -21,10 +21,10 @@ Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switc
 - **Backup Completo e Seletivo (Sync Inteligente Lockstep):** Compactação Deflate em streaming e sincronização em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis), cálculo simultâneo de SHA-256 + CRC32 (`ZipUtil::calculateDirectoryDigest`), detecção de **Conflito divergente** com confirmação explícita e contagem de `Inalterados (pulados)`.
 - **Rotação Inteligente de Histórico (`Retention Policy`):** Mantém automaticamente por `Title ID` os **5 snapshots mais recentes** (`max_snapshots`) + **1 snapshot semanal ISO-8601 distinto por até 8 semanas** (`max_weekly_snapshots`), enviando excedentes com segurança para a lixeira (`PATCH {"trashed": true}`), com paginação completa (`nextPageToken`), proteção contra apagar o último backup ou após falhas de upload e simulação `--dry-run`.
 - **Resolução de Nomes de Jogos nos Logs (`TitleResolver`):** Traduz cada `Title ID` para `Nome do Jogo [TITLE_ID]` em `sync.log` e `restore.log`, com prioridade máxima para overrides em `custom_titles.json`, cache local enxuto em `titledb_cache.json`, atualização remota opcional em streaming e fallback silencioso offline para `Título Desconhecido [TITLE_ID]`.
-- **Restauração Transacional, SpaceGuard e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido e checagem preventiva de espaço livre no SD/NAND (`SpaceGuard`) antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
+- **Restauração Transacional, SpaceGuard, Anti-Zip Slip e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido, checagem preventiva de espaço livre no SD/NAND (`SpaceGuard`) e sanitização estrita de caminhos de entrada contra *Zip Slip* antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
 - **Blindagem de Hardware & Trava RTC:** Bloqueio RAII contra auto-sleep do console (`AutoSleepGuard`) durante transferências e atualizações, aliado à trava temporal `MIN_SANE_RTC_TIMESTAMP` (< 2025) contra sobrescritas com relógio descalibrado.
 - **Leveza & Rede Otimizada (`CURLSH` + Streaming):** Upload multipart `< 5 MB` em streaming direto de `FILE*` (sem pico de RAM), protocolo `uploadType=resumable` em blocos de 2 MB para saves `>= 5 MB` com recuperação `308`/`503`, parser JSON em streaming para `titledb`, cache de token OAuth e de pastas em sessão, e `?fields=id` nas respostas da API.
-- **Auto-Updater Nativo (GitHub Releases):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, validação binária `NRO0`, substituição atômica e recarga via `envSetNextLoad`.
+- **Auto-Updater Nativo (GitHub Releases + SHA-256):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, verificação fail-closed de cabeçalho `NRO0`, tamanho e checksum criptográfico `.nro.sha256` em streaming, substituição atômica e recarga via `envSetNextLoad`.
 - **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628) e recuperação automática de pastas/arquivos na lixeira (`PATCH {"trashed": false}`).
 - **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem assets externos/RomFS, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
 - **Execução Assíncrona Não-Bloqueante:** Processamento de I/O e transferências em threads dedicadas, com suporte a cancelamento imediato a qualquer momento pelo botão `(B)`.
@@ -108,6 +108,19 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
 3. Um código de 8 dígitos será exibido na tela junto com o endereço de ativação.
 4. No celular ou computador, acesse `https://www.google.com/device`, digite o código exibido e autorize o acesso.
 5. O console detectará a autorização automaticamente e salvará as credenciais no SD.
+
+---
+
+## Segurança & Boas Práticas
+
+> [!IMPORTANT]
+> Leia as orientações abaixo antes de utilizar o **gdrive-sync** como único destino dos seus saves.
+
+- **Armazenamento Local em Texto Plano (`config.json`):** O Nintendo Switch não oferece um cofre/keychain nativo do sistema para aplicativos Homebrew de terceiros. Por essa limitação da plataforma, `client_secret`, `access_token` e `refresh_token` permanecem gravados em texto plano no arquivo `sdmc:/config/gdrive-sync/config.json`.
+- **Escopo OAuth Estritamente Restrito (`drive.file`):** O aplicativo solicita apenas o escopo `https://www.googleapis.com/auth/drive.file`. Isso garante que o **gdrive-sync** enxerga e manipula exclusivamente os arquivos e pastas criados por ele mesmo — sem qualquer permissão de leitura ou escrita sobre o restante do seu Google Drive.
+- **Proteja seu Cartão SD e Arquivo de Configuração:** Nunca compartilhe imagens do cartão SD nem envie `config.json` para terceiros, repositórios públicos ou fóruns de suporte.
+- **Revogação Imediata em Caso de Perda, Roubo ou Venda:** Se perder o console/cartão SD ou repassá-los a terceiros, acesse imediatamente [Permissões da Conta Google](https://myaccount.google.com/permissions) e revogue o acesso do seu projeto OAuth.
+- **Teste Real e Cópia Paralela Inicial (JKSV):** Antes de depender exclusivamente da nuvem, execute um teste completo de **backup seguido de restauração real** em um jogo de teste e mantenha uma cópia local paralela via **JKSV** durante os primeiros ciclos de uso.
 
 ---
 

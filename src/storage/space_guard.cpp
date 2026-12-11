@@ -10,17 +10,21 @@
 namespace Storage {
 
     std::string formatBytesHuman(uint64_t bytes) {
-        char buf[64];
         if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
-            std::snprintf(buf, sizeof(buf), "%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
-        } else if (bytes >= 1024ULL * 1024ULL) {
-            std::snprintf(buf, sizeof(buf), "%.2f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
-        } else if (bytes >= 1024ULL) {
-            std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+            const uint64_t hundredths = (bytes * 100ULL + (512ULL * 1024ULL * 1024ULL)) / (1024ULL * 1024ULL * 1024ULL);
+            const uint64_t frac = hundredths % 100ULL;
+            return std::to_string(hundredths / 100ULL) + "." + (frac < 10ULL ? "0" : "") + std::to_string(frac) + " GB";
         }
-        return std::string(buf);
+        if (bytes >= 1024ULL * 1024ULL) {
+            const uint64_t hundredths = (bytes * 100ULL + (512ULL * 1024ULL)) / (1024ULL * 1024ULL);
+            const uint64_t frac = hundredths % 100ULL;
+            return std::to_string(hundredths / 100ULL) + "." + (frac < 10ULL ? "0" : "") + std::to_string(frac) + " MB";
+        }
+        if (bytes >= 1024ULL) {
+            const uint64_t tenths = (bytes * 10ULL + 512ULL) / 1024ULL;
+            return std::to_string(tenths / 10ULL) + "." + std::to_string(tenths % 10ULL) + " KB";
+        }
+        return std::to_string(static_cast<unsigned long long>(bytes)) + " B";
     }
 
     bool HorizonSpaceProvider::getSdmcFreeSpace(uint64_t& outFreeBytes) const {

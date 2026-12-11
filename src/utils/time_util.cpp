@@ -1,4 +1,5 @@
 #include "time_util.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -61,10 +62,14 @@ namespace Utils {
         gmtime_r(&brtSeconds, &ti);
 #endif
 
-        char buf[64];
+        char buf[96];
+        const int mday = std::clamp(ti.tm_mday, 1, 31);
+        const int mon  = std::clamp(ti.tm_mon + 1, 1, 12);
+        const int year = std::clamp(ti.tm_year + 1900, 0, 9999);
+        const int hour = std::clamp(ti.tm_hour, 0, 23);
+        const int min  = std::clamp(ti.tm_min, 0, 59);
         std::snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d BRT",
-                      ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900,
-                      ti.tm_hour, ti.tm_min);
+                      mday, mon, year, hour, min);
         return std::string(buf);
     }
 

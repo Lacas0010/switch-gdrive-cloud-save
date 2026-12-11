@@ -562,9 +562,6 @@ namespace Network {
         std::fprintf(fp.get(), "  \"max_weekly_snapshots\": %d,\n", m_maxWeeklySnapshots);
         std::fprintf(fp.get(), "  \"max_size_drop_percent\": %d\n", dropPct);
         std::fprintf(fp.get(), "}\n");
-        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
-        m_rootFolderVerified = false;
-        m_folderCache.clear();
         return true;
     }
 
@@ -1151,17 +1148,22 @@ namespace Network {
 
         // 2. Envio do Snapshot Append-Only Versionado:
         // Switch Saves/<TitleID>/<AccountUid>/<TitleID>_<AccountUid>_<TimestampUTC>_<CRC32>.zip
-        char snapFileName[256];
-        std::snprintf(snapFileName, sizeof(snapFileName), "%s_%.*s_%lld_%08X.zip",
-                      tidHex, static_cast<int>(accountUid.size()), accountUid.data(),
-                      static_cast<long long>(timestampUtc), crc32);
+        char crcHexBuf[16];
+        std::snprintf(crcHexBuf, sizeof(crcHexBuf), "%08X", crc32);
+        std::string snapFileName;
+        snapFileName.reserve(48U + accountUid.size());
+        snapFileName.append(tidHex);
+        snapFileName.push_back('_');
+        snapFileName.append(accountUid.data(), accountUid.size());
+        snapFileName.push_back('_');
+        snapFileName.append(std::to_string(static_cast<long long>(timestampUtc)));
+        snapFileName.push_back('_');
+        snapFileName.append(crcHexBuf);
+        snapFileName.append(".zip");
 
         std::string uploadedSnapId;
         sendDriveFile(snapFileName, accountFolderId, "", nullptr, nullptr, &uploadedSnapId);
         if (outSnapshotFileId) *outSnapshotFileId = uploadedSnapId;
-        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
-        m_rootFolderVerified = false;
-        m_folderCache.clear();
         return true;
     }
 
@@ -1212,9 +1214,6 @@ namespace Network {
             return false;
         }
 
-        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
-        m_rootFolderVerified = false;
-        m_folderCache.clear();
         return true;
     }
 

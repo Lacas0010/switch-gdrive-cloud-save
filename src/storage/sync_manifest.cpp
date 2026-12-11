@@ -96,19 +96,13 @@ namespace Storage {
     }
 
     std::string SyncManifest::makeKey(std::string_view profileUid, u64 titleId) {
-        char buf[128];
         std::string uidUpper = profileUid.empty() ? "DEFAULT" : std::string(profileUid);
         for (char& ch : uidUpper) {
             ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         }
-        std::snprintf(
-            buf,
-            sizeof(buf),
-            "%s_%016llX",
-            uidUpper.c_str(),
-            static_cast<unsigned long long>(titleId)
-        );
-        return std::string(buf);
+        char tidBuf[24];
+        std::snprintf(tidBuf, sizeof(tidBuf), "%016llX", static_cast<unsigned long long>(titleId));
+        return uidUpper + "_" + tidBuf;
     }
 
     std::string SyncManifest::jsonEscape(std::string_view s) {

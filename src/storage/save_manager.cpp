@@ -287,9 +287,10 @@ namespace Storage {
         // 2. Prepara backup preventivo
         MKDIR_M("sdmc:/config/gdrive-sync/backups");
         std::time_t now = Utils::TimeUtil::getNowUtc();
-        char bakPath[256];
-        std::snprintf(bakPath, sizeof(bakPath), "sdmc:/config/gdrive-sync/backups/%016llX_before_restore_%lld.zip",
-                      static_cast<unsigned long long>(baseTitleId), static_cast<long long>(now));
+        char tidHex[24];
+        std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(baseTitleId));
+        std::string bakPath = std::string("sdmc:/config/gdrive-sync/backups/") + tidHex +
+                              "_before_restore_" + std::to_string(static_cast<long long>(now)) + ".zip";
         res.backupPath = bakPath;
 
 #ifdef __SWITCH__
@@ -425,9 +426,10 @@ namespace Storage {
             MKDIR_M(bDir.c_str());
         }
         std::time_t now = Utils::TimeUtil::getNowUtc();
-        char bakPath[512];
-        std::snprintf(bakPath, sizeof(bakPath), "%s/%016llX_before_restore_%lld.zip",
-                      bDir.c_str(), static_cast<unsigned long long>(baseTitleId), static_cast<long long>(now));
+        char tidHex[24];
+        std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(baseTitleId));
+        std::string bakPath = bDir + "/" + tidHex +
+                              "_before_restore_" + std::to_string(static_cast<long long>(now)) + ".zip";
         res.backupPath = bakPath;
 
         std::vector<std::string> existingFiles;

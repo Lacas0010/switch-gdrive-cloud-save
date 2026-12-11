@@ -230,8 +230,7 @@ namespace UI {
                 int textMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
                 m_display.drawTextTruncated(textX, y + m_display.s(18), meta.name, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
 
-                char verText[64];
-                std::snprintf(verText, sizeof(verText), "Versão %s", meta.version.c_str());
+                std::string verText = "Versão " + meta.version;
                 int subY = y + m_display.s(50);
                 int subH = m_display.s(14);
                 m_display.drawText(textX, subY, verText, subH, Colors::TEXT_SECONDARY);
