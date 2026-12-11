@@ -3,7 +3,7 @@
 Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switch no Google Drive.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.1-34A853?style=flat-square" alt="Versão v0.4.1" />
+  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.2-34A853?style=flat-square" alt="Versão v0.4.2" />
   <img src="https://img.shields.io/badge/Plataforma-Nintendo%20Switch-E60012?style=flat-square" alt="Nintendo Switch" />
   <img src="https://img.shields.io/badge/CFW-Atmosph%C3%A8re%201.7%2B-00D2FF?style=flat-square" alt="Atmosphere" />
   <img src="https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0-blue?style=flat-square" alt="Licença GPL-3.0" />
@@ -23,10 +23,10 @@ Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switc
 - **Resolução de Nomes de Jogos nos Logs (`TitleResolver`):** Traduz cada `Title ID` para `Nome do Jogo [TITLE_ID]` em `sync.log` e `restore.log`, com prioridade máxima para overrides em `custom_titles.json`, cache local enxuto em `titledb_cache.json`, atualização remota opcional em streaming e fallback silencioso offline para `Título Desconhecido [TITLE_ID]`.
 - **Restauração Transacional, SpaceGuard, Anti-Zip Slip e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido, checagem preventiva de espaço livre no SD/NAND (`SpaceGuard`) e sanitização estrita de caminhos de entrada contra *Zip Slip* antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
 - **Blindagem de Hardware & Trava RTC:** Bloqueio RAII contra auto-sleep do console (`AutoSleepGuard`) durante transferências e atualizações, aliado à trava temporal `MIN_SANE_RTC_TIMESTAMP` (< 2025) contra sobrescritas com relógio descalibrado.
-- **Leveza & Rede Otimizada (`CURLSH` + Streaming):** Upload multipart `< 5 MB` em streaming direto de `FILE*` (sem pico de RAM), protocolo `uploadType=resumable` em blocos de 2 MB para saves `>= 5 MB` com recuperação `308`/`503`, parser JSON em streaming para `titledb`, cache de token OAuth e de pastas em sessão, e `?fields=id` nas respostas da API.
+- **Leveza & Rede Otimizada (`CURLSH` + TLS Fail-Closed + Streaming):** Upload multipart `< 5 MB` em streaming direto de `FILE*` (sem pico de RAM), protocolo `uploadType=resumable` em blocos de 2 MB para saves `>= 5 MB` com recuperação `308`/`503`, validação TLS estritamente *fail-closed* (`VERIFYPEER=1`, `VERIFYHOST=2`) com CA bundle embutido em `romfs:/cacert.pem`, parser JSON em streaming para `titledb`, cache de token OAuth e de pastas em sessão, e `?fields=id` nas respostas da API.
 - **Auto-Updater Nativo (GitHub Releases + SHA-256):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, verificação fail-closed de cabeçalho `NRO0`, tamanho e checksum criptográfico `.nro.sha256` em streaming, substituição atômica e recarga via `envSetNextLoad`.
 - **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628) e recuperação automática de pastas/arquivos na lixeira (`PATCH {"trashed": false}`).
-- **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem assets externos/RomFS, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
+- **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem sprites/imagens externas, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
 - **Execução Assíncrona Não-Bloqueante:** Processamento de I/O e transferências em threads dedicadas, com suporte a cancelamento imediato a qualquer momento pelo botão `(B)`.
 
 ---
@@ -57,7 +57,7 @@ sdmc:/
            ├── manifest.json            # Manifesto local SHA-256 / CRC32 (gerado automaticamente)
            ├── sync.log                 # Log de sincronização e retenção (gerado automaticamente)
            ├── restore.log              # Log de restauração transacional (gerado automaticamente)
-           └── cacert.pem               # Certificados de autoridade CA para validação TLS
+           └── cacert.pem               # Override opcional de CAs TLS (bundle padrão já embutido em romfs:/cacert.pem no .nro)
 ```
 
 > [!TIP]
@@ -116,6 +116,7 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
 > [!IMPORTANT]
 > Leia as orientações abaixo antes de utilizar o **gdrive-sync** como único destino dos seus saves.
 
+- **Validação TLS Fail-Closed & CA Bundle Embutido:** Todas as conexões HTTPS (`DriveClient`, `Updater` e `TitleResolver`) exigem validação estrita de certificado e hostname (`CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2`), utilizando o bundle de CAs oficial embutido em `romfs:/cacert.pem` dentro do `.nro` (ou override opcional em `sdmc:/config/gdrive-sync/cacert.pem`) e abortando caso nenhum CA válido esteja disponível.
 - **Armazenamento Local em Texto Plano (`config.json`):** O Nintendo Switch não oferece um cofre/keychain nativo do sistema para aplicativos Homebrew de terceiros. Por essa limitação da plataforma, `client_secret`, `access_token` e `refresh_token` permanecem gravados em texto plano no arquivo `sdmc:/config/gdrive-sync/config.json`.
 - **Escopo OAuth Estritamente Restrito (`drive.file`):** O aplicativo solicita apenas o escopo `https://www.googleapis.com/auth/drive.file`. Isso garante que o **gdrive-sync** enxerga e manipula exclusivamente os arquivos e pastas criados por ele mesmo — sem qualquer permissão de leitura ou escrita sobre o restante do seu Google Drive.
 - **Proteja seu Cartão SD e Arquivo de Configuração:** Nunca compartilhe imagens do cartão SD nem envie `config.json` para terceiros, repositórios públicos ou fóruns de suporte.

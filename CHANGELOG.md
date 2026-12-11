@@ -4,6 +4,18 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.4.2] - 2026-12-11
+### Security
+- **TLS Estritamente Fail-Closed (`Network::applyTlsPolicy` / `Network::applyReusableCurlDefaults`):** Removido completamente qualquer fallback que definia `CURLOPT_SSL_VERIFYPEER = 0L` ou `CURLOPT_SSL_VERIFYHOST = 0L` em `curl_session.cpp`, `updater.cpp` e clientes de rede; verificação de certificado e hostname (`1L` / `2L`) agora é incondicional.
+- **CA Bundle Embutido em `romfs:/cacert.pem`:** Adicionado `gui/romfs/cacert.pem` (bundle Mozilla/cURL) embutido diretamente no `.nro` via `ROMFS := romfs` (`--romfsdir`) no `gui/Makefile` e inicializado via `romfsInit()`/`romfsExit()` em `src/main.cpp`. No Switch, overrides opcionais em `sdmc:/` mantêm prioridade sobre `romfs:/cacert.pem`, e a ausência de um CA bundle válido aborta a requisição de forma segura (*fail-closed*).
+- **Atualização do `SECURITY-REVIEW.md`:** Achado `HIGH` de fallback TLS marcado como **RESOLVIDO**, correção do Stage 2 documentada e limitações aceitas da plataforma mantidas com transparência.
+
+### Fixed
+- **QA Stage 2 (`-Werror=unused-result`):** Tratamento explícito dos retornos de `std::fread` em `tests/unit/test_zip_slip.cpp` (`readFileText`) e de escritas em `src/core/sync_engine.cpp`, com `-Werror=unused-result` ativo em `STRICT_CXX_FLAGS` no `tests/run_tests.py`.
+
+### Changed
+- **Configuração TLS Unificada & Novos Testes:** Centralização de TLS/CA resolution em `src/network/curl_session.*` reutilizada por `DriveClient`, `Updater` e `TitleResolver`, acompanhada de novos testes Catch2 (`tests/unit/test_tls_security.cpp`).
+
 ## [0.4.1] - 2026-12-11
 
 ### Security

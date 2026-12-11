@@ -10,6 +10,7 @@ SRCS = \
 	test_rollback.cpp \
 	test_updater.cpp \
 	test_zip_slip.cpp \
+	test_tls_security.cpp \
 	test_safety_guards.cpp \
 	test_resumable_upload.cpp \
 	test_sync_intelligence.cpp \

@@ -137,7 +137,11 @@ namespace {
         std::fseek(fp, 0, SEEK_SET);
         std::string s(static_cast<size_t>(sz > 0 ? sz : 0), '\0');
         if (sz > 0) {
-            std::fread(s.data(), 1, static_cast<size_t>(sz), fp);
+            const size_t expected = static_cast<size_t>(sz);
+            const size_t got = std::fread(s.data(), 1, expected, fp);
+            if (got != expected) {
+                s.resize(got);
+            }
         }
         std::fclose(fp);
         return s;

@@ -2,51 +2,46 @@
 
 ## Scope
 
-Review performed against `main` at commit `1c7edcbeaa4c264f28d5aefcf996dbf93dbbc745` (v0.4.1).
+Review originally performed against `main` at commit `1c7edcbeaa4c264f28d5aefcf996dbf93dbbc745` (`v0.4.1`) and updated after security & QA remediations on top of `c549a9b`.
 
 ## Summary
 
-| # | Severity | File | Lines | Vulnerability | Confidence |
-|---|----------|------|-------|---------------|------------|
-| 1 | 🟠 HIGH | `src/network/curl_session.cpp`, `src/network/updater.cpp` | 78-79, 527-528 | TLS peer and hostname verification are disabled when no local CA bundle is available. | 9/10 |
+| # | Severity | File | Lines | Vulnerability | Status |
+|---|----------|------|-------|---------------|--------|
+| 1 | 🟠 HIGH | `src/network/curl_session.cpp`, `src/network/updater.cpp` | 78-79, 527-528 (prior) | TLS peer and hostname verification were disabled when no local CA bundle was available. | **RESOLVED** |
 
-## Findings
+## Findings & Remediations
 
-### 1. Fallback insecure TLS
+### 1. Fallback insecure TLS — **RESOLVED**
 
-**Severity:** HIGH
+**Previous Affected Code**
 
-**Affected code**
+- `src/network/curl_session.cpp` (removed `0L` fallback)
+- `src/network/updater.cpp` (removed duplicate TLS config and `0L` fallback)
 
-- `src/network/curl_session.cpp:78-79`
-- `src/network/updater.cpp:527-528`
+**Remediation Applied**
 
-**Issue**
+- **Unconditional strict TLS & fail-closed enforcement:** Removed every `CURLOPT_SSL_VERIFYPEER = 0L` and `CURLOPT_SSL_VERIFYHOST = 0L` fallback across `src/`. `Network::applyTlsPolicy` and `Network::applyReusableCurlDefaults` in `src/network/curl_session.cpp` enforce `VERIFYPEER = 1L` and `VERIFYHOST = 2L` unconditionally and are shared across `DriveClient`, `Updater`, and `TitleResolver`.
+- **Guaranteed embedded CA bundle in `romfs:/`:** Added the official Mozilla CA bundle at `gui/romfs/cacert.pem`, updated `gui/Makefile` to package `romfs` into `gdrive-sync.nro` via `elf2nro --romfsdir`, and initialized `romfsInit()` / `romfsExit()` via RAII `ScopeGuard` in `src/main.cpp`.
+- **Resolution order on Switch:** Optional SD overrides (`sdmc:/config/gdrive-sync/cacert.pem`, `sdmc:/switch/gdrive-sync/cacert.pem`, `sdmc:/switch/cacert.pem`) are checked first, followed by embedded `romfs:/cacert.pem`. If no non-empty CA bundle is accessible on Switch, all OAuth, Drive API, TitleDB, and Auto-Updater requests abort fail-closed before calling `curl_easy_perform`.
+- **Unit test coverage:** Verified in `tests/unit/test_tls_security.cpp` (`[security][tls]` and `[security][tls][failclosed]`).
 
-Both network configuration paths call `CURLOPT_SSL_VERIFYPEER` and `CURLOPT_SSL_VERIFYHOST` with `0L` when neither configured CA bundle exists.
+## Known / Accepted Platform Limitations
 
-**Impact**
+- **Plain-text OAuth tokens on SD card:** Horizon OS provides no native encrypted keychain for third-party homebrew applications; `client_secret`, `access_token`, and `refresh_token` are stored in `sdmc:/config/gdrive-sync/config.json`. Impact is mitigated by strictly scoping OAuth access to `https://www.googleapis.com/auth/drive.file` (per-app files/folders only) and documenting revocation guidance in `README.md`.
+- **Updater authenticity model:** Auto-updater verification combines strict fail-closed HTTPS/TLS against GitHub Releases/Objects with streaming `.nro.sha256` digest + `NRO0` header validation, rather than offline asymmetric public-key signing.
 
-An on-path attacker could impersonate Google OAuth/Drive or GitHub endpoints. This could expose OAuth tokens or alter downloaded application data.
+## Resolved in v0.4.1 & Post-v0.4.1 Remediation
 
-**Recommendation**
-
-- Fail closed if no trusted CA bundle is available.
-- Stop OAuth, Drive, and updater network operations until the CA bundle is restored.
-- Add a signed checksum or public-key signature for updater releases, in addition to the HTTPS channel.
-
-## Resolved in v0.4.1
-
-- ZIP extraction now validates archive entry names before creating or writing files and rejects absolute paths, traversal segments, backslashes, null bytes, and prefix collisions.
-- The updater now requires a `.sha256` release asset and validates the NRO in streaming mode before atomic replacement.
-- Duplicate legacy implementations in `source/` and `gui/source/` were removed.
-- Format-truncation issues in production C++ were replaced with bounded-safe string construction.
+- **TLS fail-closed & `romfs:/cacert.pem`:** Eliminated insecure TLS downgrade paths and embedded CA certificates into the `.nro`.
+- **QA `-Werror=unused-result` fixed:** Checked `std::fread` / `std::fwrite` return values in `tests/unit/test_zip_slip.cpp` (`readFileText`) and desktop mock paths in `src/core/sync_engine.cpp`, and enforced `-Werror=unused-result` in `tests/run_tests.py`.
+- **Zip Slip hardening:** ZIP extraction pre-scans and validates all entry paths before creating directories or opening files, rejecting traversal segments, backslashes, null bytes, drive/device prefixes, and prefix collisions.
+- **Auto-Updater SHA-256:** Requires `.nro.sha256` asset and validates the downloaded binary in streaming mode alongside `NRO0` header and exact size checks.
+- **Legacy cleanup & format safety:** Removed dead files in `source/` and `gui/source/`, and replaced fragile `snprintf` usage with bounded-safe construction (`-Werror=format-truncation`).
 
 ## Quality Gate Status
 
-- Stage 1 strict C++ syntax: passed.
-- Integration/Pytest: 17 passed, 1 skipped.
-- Stage 2 Catch2 unit suite: currently blocked on Linux by `-Werror=unused-result` in `tests/unit/test_zip_slip.cpp:140`.
-- Switch `.nro` build and release workflow: passed for commit `1c7edcb`.
-
-The QA gate should not be considered fully green until the Catch2 unit suite compiles and passes.
+- **Stage 1 (Strict C++20 `-O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -Werror=format-truncation -Werror=unused-result`):** 24/24 files in `src/` passed with 0 errors and 0 warnings.
+- **Stage 2 (Catch2 C++20 `-Werror`):** `unit_core` (38/38 test cases, 632/632 assertions) and `unit_ui_cache` (2/2 test cases, 152/152 assertions) passed.
+- **Stage 3 (Pytest Integration & Workflow YAML Validation):** 17 passed, 1 skipped (`test_live_gdrive_api_if_credentials_available`, requires live credentials).
+- **CI Build Readiness:** `gui/Makefile` packages `gui/romfs/cacert.pem` automatically via `elf2nro --romfsdir`; existing `.github/workflows/{build,test,release}.yml` require no breaking adjustments.

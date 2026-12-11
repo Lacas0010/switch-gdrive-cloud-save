@@ -15,10 +15,11 @@ TARGET          := gdrive-sync
 BUILD           := build
 SOURCES         := ../src ../src/core ../src/network ../src/storage ../src/ui ../src/utils
 INCLUDES        := include ../src ../src/core ../src/network ../src/storage ../src/ui ../src/utils
+ROMFS           := romfs
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.4.1
+APP_VERSION     := 0.4.2
 
 DEBUG           ?= 0
 ifeq ($(DEBUG),1)
@@ -110,13 +111,13 @@ else
 
 all: $(OUTPUT).nro
 
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(TOPDIR)/$(ROMFS)/cacert.pem
 	@if [ -f "$(TOPDIR)/icon.jpg" ]; then \
-		elf2nro $< $@ --nacp=$(OUTPUT).nacp --icon=$(TOPDIR)/icon.jpg; \
+		elf2nro $(OUTPUT).elf $@ --nacp=$(OUTPUT).nacp --icon=$(TOPDIR)/icon.jpg --romfsdir=$(TOPDIR)/$(ROMFS); \
 	else \
-		elf2nro $< $@ --nacp=$(OUTPUT).nacp; \
+		elf2nro $(OUTPUT).elf $@ --nacp=$(OUTPUT).nacp --romfsdir=$(TOPDIR)/$(ROMFS); \
 	fi
-	@echo "NRO gerado com sucesso: $@"
+	@echo "NRO gerado com sucesso (com romfs:/cacert.pem): $@"
 
 $(OUTPUT).nacp:
 	@nacptool --create "$(APP_TITLE)" "$(APP_AUTHOR)" "$(APP_VERSION)" $@

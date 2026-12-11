@@ -410,8 +410,11 @@ namespace Core {
 #else
             std::string mockDir = "sdmc:/config/gdrive-sync/temp/mock_" + std::string(tidHex);
             MKDIR_S(mockDir.c_str());
-            FILE* mf = std::fopen((mockDir + "/data.bin").c_str(), "wb");
-            if (mf) { std::fwrite("DATA", 1, 4, mf); std::fclose(mf); }
+            if (auto mf = Core::openFile((mockDir + "/data.bin").c_str(), "wb")) {
+                if (std::fwrite("DATA", 1, 4, mf.get()) != 4U) {
+                    Utils::Logger::log("SYNC", "Falha ao gravar arquivo mock local.");
+                }
+            }
             prep = prepareBackupArchive(
                 mockDir,
                 tempZip,
@@ -668,8 +671,11 @@ namespace Core {
 #else
         std::string mockDir = "sdmc:/config/gdrive-sync/temp/mock_" + std::string(tidHex);
         MKDIR_S(mockDir.c_str());
-        FILE* mf = std::fopen((mockDir + "/data.bin").c_str(), "wb");
-        if (mf) { std::fwrite("DATA", 1, 4, mf); std::fclose(mf); }
+        if (auto mf = Core::openFile((mockDir + "/data.bin").c_str(), "wb")) {
+            if (std::fwrite("DATA", 1, 4, mf.get()) != 4U) {
+                Utils::Logger::log("SYNC", "Falha ao gravar arquivo mock local.");
+            }
+        }
         prep = prepareBackupArchive(
             mockDir,
             tempZip,

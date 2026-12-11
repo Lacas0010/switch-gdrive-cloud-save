@@ -378,8 +378,8 @@ namespace Network {
         } else {
             curl_easy_reset(m_easyHandle.get());
         }
-        if (m_easyHandle) {
-            applyReusableCurlDefaults(m_easyHandle.get());
+        if (m_easyHandle && !applyReusableCurlDefaults(m_easyHandle.get())) {
+            return nullptr;
         }
         return m_easyHandle.get();
     }
@@ -576,7 +576,9 @@ namespace Network {
     ) {
         CurlProgressData progData{cancelToken, nullptr};
 
-        applyReusableCurlDefaults(curl);
+        if (!applyReusableCurlDefaults(curl)) {
+            return CURLE_SSL_CACERT_BADFILE;
+        }
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferInfoCallback);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progData);
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);

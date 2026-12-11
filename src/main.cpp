@@ -26,6 +26,15 @@ int main(int argc, char* argv[]) {
     Network::Updater::cleanupOrphanArtifacts(selfNroPath);
 
 #ifdef __SWITCH__
+    // Monta RomFS embutido no .nro (garante acesso a romfs:/cacert.pem para TLS estrito)
+    Result romfsRc = romfsInit();
+    if (R_FAILED(romfsRc)) {
+        Utils::Logger::log("MAIN", "Aviso: romfsInit() falhou; TLS dependerá de cacert.pem no cartão SD.");
+    }
+    auto romfsGuard = Core::makeScopeGuard([romfsRc]() {
+        if (R_SUCCEEDED(romfsRc)) romfsExit();
+    });
+
     // Serviços de idioma do sistema e rede (essenciais para NACP e DNS/libcurl)
     Result setRc = setInitialize();
     auto setGuard = Core::makeScopeGuard([setRc]() {

@@ -128,7 +128,9 @@ namespace Utils {
             Core::UniqueCurl curl(curl_easy_init());
             if (!curl) return false;
 
-            Network::applyReusableCurlDefaults(curl.get());
+            if (!Network::applyReusableCurlDefaults(curl.get())) {
+                return false;
+            }
 
             std::unordered_map<std::string, std::string> streamedMap;
             TitleDbStreamParser parser(streamedMap);

@@ -15,8 +15,6 @@ namespace Network {
     namespace {
         constexpr const char* kFallbackNroPath = "sdmc:/switch/gdrive-sync/gdrive-sync.nro";
         constexpr const char* kGitHubLatestReleaseUrl = "https://api.github.com/repos/Lacas0010/switch-gdrive-cloud-save/releases/latest";
-        constexpr const char* kCaBundlePrimary = "sdmc:/config/gdrive-sync/cacert.pem";
-        constexpr const char* kCaBundleSecondary = "sdmc:/switch/cacert.pem";
         constexpr uint64_t kMinValidNroSizeBytes = 65536ULL;
 
         bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
@@ -547,8 +545,15 @@ namespace Network {
             return 0;
         }
 
-        void configureCurlCommon(CURL* curl, const std::string& userAgent, UpdaterCurlContext* ctx) {
-            applyReusableCurlDefaults(curl);
+        bool configureCurlCommon(
+            CURL* curl,
+            const std::string& userAgent,
+            UpdaterCurlContext* ctx,
+            std::string& outError
+        ) {
+            if (!applyReusableCurlDefaults(curl, &outError)) {
+                return false;
+            }
             curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent.c_str());
             curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
             curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
@@ -556,23 +561,10 @@ namespace Network {
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 15L);
-
-            if (fileExists(kCaBundlePrimary)) {
-                curl_easy_setopt(curl, CURLOPT_CAINFO, kCaBundlePrimary);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-            } else if (fileExists(kCaBundleSecondary)) {
-                curl_easy_setopt(curl, CURLOPT_CAINFO, kCaBundleSecondary);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-            } else {
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-                curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-            }
-
             curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, updaterXferCallback);
             curl_easy_setopt(curl, CURLOPT_XFERINFODATA, ctx);
             curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            return true;
         }
 #endif
     } // namespace
@@ -699,7 +691,16 @@ namespace Network {
         headers.reset(curl_slist_append(headers.release(), "Accept: application/vnd.github+json"));
         curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
 
-        configureCurlCommon(curl.get(), userAgent, &curlCtx);
+        std::string tlsErr;
+        if (!configureCurlCommon(curl.get(), userAgent, &curlCtx, tlsErr)) {
+            Utils::Logger::log("UPDATER", ("Checagem TLS abortada (fail-closed): " + tlsErr).c_str());
+            if (manual) {
+                setState(UpdateState::FAILED, "Erro na configuração TLS.", tlsErr);
+            } else {
+                setState(UpdateState::IDLE, "");
+            }
+            return;
+        }
 
         CURLcode res = curl_easy_perform(curl.get());
         long httpCode = 0;
@@ -793,7 +794,12 @@ namespace Network {
             curl_easy_setopt(curlSha.get(), CURLOPT_URL, release.checksumDownloadUrl.c_str());
             curl_easy_setopt(curlSha.get(), CURLOPT_WRITEFUNCTION, updaterBoundedStringWriteCallback);
             curl_easy_setopt(curlSha.get(), CURLOPT_WRITEDATA, &boundedDst);
-            configureCurlCommon(curlSha.get(), userAgent, &shaCurlCtx);
+            std::string tlsErr;
+            if (!configureCurlCommon(curlSha.get(), userAgent, &shaCurlCtx, tlsErr)) {
+                Utils::Logger::log("UPDATER", ("Download .sha256 abortado (TLS fail-closed): " + tlsErr).c_str());
+                setState(UpdateState::FAILED, "Erro na configuração TLS.", tlsErr);
+                return;
+            }
 
             CURLcode shaRes = curl_easy_perform(curlSha.get());
             long shaHttpCode = 0;
@@ -851,7 +857,14 @@ namespace Network {
             curl_easy_setopt(curl.get(), CURLOPT_URL, release.downloadUrl.c_str());
             curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, updaterFileWriteCallback);
             curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, fp.get());
-            configureCurlCommon(curl.get(), userAgent, &curlCtx);
+            std::string tlsErr;
+            if (!configureCurlCommon(curl.get(), userAgent, &curlCtx, tlsErr)) {
+                fp.reset();
+                std::remove(tmpPath.c_str());
+                Utils::Logger::log("UPDATER", ("Download .nro abortado (TLS fail-closed): " + tlsErr).c_str());
+                setState(UpdateState::FAILED, "Erro na configuração TLS.", tlsErr);
+                return;
+            }
 
             CURLcode res = curl_easy_perform(curl.get());
             long httpCode = 0;

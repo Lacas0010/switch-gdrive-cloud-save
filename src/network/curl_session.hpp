@@ -1,8 +1,39 @@
 #pragma once
 #include "../common.hpp"
+#include <functional>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace Network {
+
+    struct TlsConfigResult {
+        bool ok = false;
+        bool verifyPeer = true;
+        long verifyHost = 2L;
+        std::string caBundlePath;
+        bool usesSystemStore = false;
+        std::string errorMessage;
+    };
+
+    struct TlsOptionSink {
+        std::function<void(const char*)> setCaInfo;
+        std::function<void(long)> setVerifyPeer;
+        std::function<void(long)> setVerifyHost;
+    };
+
+    std::vector<std::string> defaultCaBundleSearchPaths();
+
+    TlsConfigResult resolveTlsConfig(
+        const std::vector<std::string>& candidatePaths,
+        bool requireExplicitBundle
+    );
+
+    bool applyTlsPolicy(
+        const TlsConfigResult& tls,
+        const TlsOptionSink& sink,
+        std::string* outError = nullptr
+    );
 
 #ifdef HAS_LIBCURL_HEADER
     class CurlSharePool {
@@ -27,7 +58,7 @@ namespace Network {
         Core::UniqueCurlShare m_share;
     };
 
-    void applyReusableCurlDefaults(CURL* curl);
+    bool applyReusableCurlDefaults(CURL* curl, std::string* outError = nullptr);
 #endif
 
 } // namespace Network
