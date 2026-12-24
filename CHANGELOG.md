@@ -4,6 +4,15 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.5.1] - 2026-12-24
+
+### Atenção ao atualizar
+- **Quem está na 0.4.2 ou na 0.5.0 precisa instalar esta versão manualmente:** copie o `gdrive-sync.nro` para `sdmc:/switch/gdrive-sync/`, substituindo o antigo. O atualizador dessas versões falha com "Falha ao criar backup de segurança (.bak)". Suas configurações são mantidas.
+- As mudanças da 0.5.0 ainda estão em teste no console. Antes de usar, faça uma cópia dos seus saves com o JKSV.
+
+### Fixed
+- O atualizador não conseguia trocar o `.nro`, porque o próprio app mantinha o arquivo aberto desde a 0.4.2.
+
 ## [0.5.0] - 2026-12-24
 
 ### Atenção ao atualizar

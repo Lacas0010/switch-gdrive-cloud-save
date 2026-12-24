@@ -19,7 +19,7 @@ ROMFS           := romfs
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.5.0
+APP_VERSION     := 0.5.1
 
 DEBUG           ?= 0
 ifeq ($(DEBUG),1)

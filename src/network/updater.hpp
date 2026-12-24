@@ -2,6 +2,7 @@
 #include "../common.hpp"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -110,6 +111,15 @@ namespace Network {
             const std::atomic<bool>* cancelToken = nullptr
         );
         static bool atomicReplaceFile(const std::string& targetPath, const std::string& tmpPath, std::string& outError);
+        // O Horizon não renomeia arquivo aberto, e o romfs mantém o próprio .nro aberto:
+        // solta antes da troca e reabre depois, dê certo ou não.
+        static bool replaceRunningExecutable(
+            const std::string& targetPath,
+            const std::string& tmpPath,
+            const std::function<void()>& releaseExecutable,
+            const std::function<void()>& reopenExecutable,
+            std::string& outError
+        );
         static void cleanupOrphanArtifacts(const std::string& targetNroPath);
         static std::string formatByteSize(uint64_t bytes);
 

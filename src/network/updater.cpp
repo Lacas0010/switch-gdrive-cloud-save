@@ -5,6 +5,7 @@
 #include "../utils/log.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -910,7 +911,18 @@ namespace Network {
 
         setState(UpdateState::APPLYING, "Aplicando atualização e reiniciando...");
         std::string repErr;
-        if (!atomicReplaceFile(m_targetNroPath, tmpPath, repErr)) {
+        std::function<void()> releaseRomfs = []() {};
+        std::function<void()> reopenRomfs = []() {};
+#ifdef __SWITCH__
+        bool romfsReleased = false;
+        releaseRomfs = [&romfsReleased]() { romfsReleased = R_SUCCEEDED(romfsUnmount("romfs")); };
+        reopenRomfs = [&romfsReleased]() {
+            if (romfsReleased && R_FAILED(romfsMountSelf("romfs"))) {
+                Utils::Logger::log("UPDATER", "romfs não pôde ser reaberto; reabra o aplicativo.");
+            }
+        };
+#endif
+        if (!replaceRunningExecutable(m_targetNroPath, tmpPath, releaseRomfs, reopenRomfs, repErr)) {
             Utils::Logger::log("UPDATER", ("Substituição atômica falhou: " + repErr).c_str());
             setState(UpdateState::FAILED, "Falha ao substituir binário .nro.", repErr);
             return;
@@ -1374,7 +1386,7 @@ namespace Network {
         bool targetExisted = fileExists(targetPath.c_str());
         if (targetExisted) {
             if (std::rename(targetPath.c_str(), bakPath.c_str()) != 0) {
-                outError = "Falha ao criar backup de segurança (.bak) do executável atual.";
+                outError = "Falha ao criar backup de segurança (.bak) do executável atual (erro " + std::to_string(errno) + ").";
                 return false;
             }
         }
@@ -1392,6 +1404,19 @@ namespace Network {
             std::remove(bakPath.c_str());
         }
         return true;
+    }
+
+    bool Updater::replaceRunningExecutable(
+        const std::string& targetPath,
+        const std::string& tmpPath,
+        const std::function<void()>& releaseExecutable,
+        const std::function<void()>& reopenExecutable,
+        std::string& outError
+    ) {
+        releaseExecutable();
+        const bool ok = atomicReplaceFile(targetPath, tmpPath, outError);
+        reopenExecutable();
+        return ok;
     }
 
     void Updater::cleanupOrphanArtifacts(const std::string& targetNroPath) {

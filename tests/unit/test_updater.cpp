@@ -313,6 +313,35 @@ TEST_CASE("Updater - Substituicao Atomica, Rollback e Limpeza", "[updater][atomi
         std::remove(target.c_str());
     }
 
+    SECTION("Executavel aberto pelo proprio app (romfs) e solto antes da troca e reaberto depois") {
+        writeBytesToFile(target, {'O', 'L', 'D'});
+        writeBytesToFile(tmp, {'N', 'E', 'W'});
+        FILE* held = std::fopen(target.c_str(), "rb"); // Como o romfs faz com o .nro
+        REQUIRE(held != nullptr);
+        std::string seenOnReopen;
+        auto release = [&]() {
+            std::fclose(held);
+            held = nullptr;
+        };
+        auto reopen = [&]() { seenOnReopen = readBytesAsString(target); };
+        std::string err;
+#if defined(_WIN32)
+        // O Windows tem a mesma regra do console: sem soltar o arquivo, a troca falha e nada muda
+        REQUIRE_FALSE(Network::Updater::atomicReplaceFile(target, tmp, err));
+        REQUIRE(readBytesAsString(target) == "OLD");
+        REQUIRE(readBytesAsString(tmp) == "NEW");
+#endif
+        REQUIRE(Network::Updater::replaceRunningExecutable(target, tmp, release, reopen, err));
+        REQUIRE(held == nullptr);
+        REQUIRE(seenOnReopen == "NEW");
+
+        // Falhou: reabre também, com a versão antiga no lugar
+        seenOnReopen.clear();
+        REQUIRE_FALSE(Network::Updater::replaceRunningExecutable(target, tmp, []() {}, reopen, err));
+        REQUIRE(seenOnReopen == "NEW");
+        std::remove(target.c_str());
+    }
+
     SECTION("cleanupOrphanArtifacts remove .tmp e .bak antigos sem afetar o .nro") {
         writeBytesToFile(target, {'A', 'P', 'P'});
         writeBytesToFile(tmp, {'T', 'M', 'P'});

@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef APP_VERSION_STR
-#define APP_VERSION_STR "0.5.0"
+#define APP_VERSION_STR "0.5.1"
 #endif
 
 #ifdef __SWITCH__

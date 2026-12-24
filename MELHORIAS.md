@@ -122,6 +122,7 @@ Itens que só podem ser confirmados no aparelho. Antes de começar, faça uma c�
 
 - [x] O `.nro` compila no GitHub Actions (v0.5.0)
 - [ ] O app abre, e os acentos aparecem corretamente
+- [ ] O atualizador instala uma versão nova (falhou da 0.4.2 para a 0.5.0; corrigido na 0.5.1, só dá para confirmar na atualização seguinte)
 
 **Backup**
 
