@@ -120,7 +120,7 @@ Itens que só podem ser confirmados no aparelho. Antes de começar, faça uma c�
 
 **Compilação**
 
-- [ ] O `.nro` compila no GitHub Actions (aqui só foi possível conferir os tipos com os cabeçalhos da libnx 4.12.0)
+- [x] O `.nro` compila no GitHub Actions (v0.5.0)
 - [ ] O app abre, e os acentos aparecem corretamente
 
 **Backup**
