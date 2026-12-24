@@ -34,7 +34,8 @@ namespace UI {
         void render();
 
         uint64_t getStaticStateKey() const noexcept;
-        u64 getSelectedTitleId() const noexcept;
+        u64 getSelectedTitleId() const noexcept { return getSelectedKey().titleId; }
+        Storage::SaveKey getSelectedKey() const noexcept; // titleId 0 = nenhum
 
     private:
         Display& m_display;

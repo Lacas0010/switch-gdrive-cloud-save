@@ -1,5 +1,8 @@
 #pragma once
 #include "../common.hpp"
+#include "save_fs.hpp"
+#include "sync_manifest.hpp"
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,24 +17,43 @@ namespace Storage {
     struct GameSaveInfo {
         u64 titleId = 0;
         AccountUid uid{};
-        std::string uidStr;
-        std::time_t lastModified = 0;
+        std::time_t lastBackup = 0; // Última sincronização deste perfil (0 = nunca)
         size_t sizeBytes = 0;
-        u32 lastCrc = 0;
         bool isDeviceSave = false;
+
+        SaveKey key() const { return {titleId, uid, isDeviceSave ? SaveKind::DEVICE : SaveKind::ACCOUNT}; }
+    };
+
+    // Retrato do conteúdo atual de um save local
+    struct LocalSaveStats {
+        bool exists = false;   // Falso só quando o save comprovadamente não existe
+        bool readable = false;
+        bool empty = false;    // Partição criada, mas sem nenhum arquivo
+        uint64_t bytes = 0;
+        bool hasCrc = false;
+        u32 crc32 = 0;
+        std::time_t modifiedTime = 0; // Data do último commit do save (0 = desconhecida)
     };
 
     struct TransactionalRestoreResult {
         bool success = false;
+        bool saveDamaged = false; // A restauração falhou e o save original não pôde ser recuperado
         std::string errorMessage;
-        std::string backupPath;
+        std::string backupPath;   // Backup preventivo (vazio se não havia save)
         size_t restoredFilesCount = 0;
+    };
+
+    // Backup preventivo guardado no cartão SD antes de uma restauração
+    struct LocalBackup {
+        std::string path;
+        std::time_t createdAt = 0;
+        size_t sizeBytes = 0;
+        bool ownerKnown = true; // Falso para arquivos de versões antigas, sem perfil no nome
     };
 
     class SaveManager {
     public:
-        SaveManager();
-        ~SaveManager();
+        SaveManager() = default;
 
         // Obtém o perfil de usuário ativo no console
         static bool getActiveAccount(AccountUid& outUid);
@@ -39,42 +61,35 @@ namespace Storage {
         // Enumera todos os jogos com partição de save existente no console para o usuário
         std::vector<GameSaveInfo> listAvailableSaves(const AccountUid& uid);
 
-        // Calcula o tamanho total real dos arquivos em save:/ e a data de modificação mais recente
-        bool getLocalSaveStats(u64 titleId, const AccountUid& uid, size_t& outBytes, std::time_t& outLastModified);
+        // Tamanho, CRC32 do conteúdo e data real do save, em uma única montagem somente leitura.
+        // Se o save não recebeu novo commit desde a última consulta, reaproveita o resultado.
+        LocalSaveStats getLocalSaveStats(const SaveKey& key, const std::atomic<bool>* cancelToken = nullptr);
 
-        // Gestão de timestamps e metadados locais gravados no SDMC
-        std::time_t getLocalSaveTimestamp(u64 titleId, const AccountUid& uid);
-        void setLocalSaveTimestamp(u64 titleId, std::time_t ts);
+        // Backups preventivos deste save, do mais novo para o mais antigo
+        static std::vector<LocalBackup> listLocalBackups(const SaveKey& key);
 
-        // Executa a restauração transacional com backup preventivo e rollback garantido
+        // Referência do último sync, separada por perfil (instância única no aplicativo)
+        SyncManifest& manifest() noexcept { return m_manifest; }
+
+        // Confere o ZIP, guarda um backup preventivo e troca o conteúdo do save.
+        // Em qualquer falha ou cancelamento o save original é mantido ou recuperado.
         static TransactionalRestoreResult restoreSaveFromZip(
-            u64 titleId,
-            const AccountUid& uid,
-            std::string_view localZipPath,
-            const std::atomic<bool>* cancelToken = nullptr
+            const SaveKey& key,
+            std::string_view zipPath,
+            const std::atomic<bool>* cancelToken = nullptr,
+            const ISpaceProvider* spaceProvider = nullptr // Substituído só nos testes
         );
-
-        // Executa restauração em diretórios explícitos com provedor de espaço injetável (usado na suíte e transação local)
-        static TransactionalRestoreResult restoreSaveToDirectory(
-            u64 titleId,
-            std::string_view localZipPath,
-            std::string_view targetSaveDir,
-            std::string_view backupDir,
-            const ISpaceProvider* spaceProvider,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-
-        // Formatadores utilitários de AccountUid
-        static std::string formatUid(const AccountUid& uid);
-        static AccountUid parseUid(std::string_view str);
 
     private:
-        void loadTimestamps();
-        void saveTimestamps();
-
         std::mutex m_mutex;
-        std::map<u64, std::time_t> m_timestamps;
-        std::string m_timestampsPath;
+        SyncManifest m_manifest;
+
+        struct CachedStats {
+            u64 commitId = 0;
+            std::time_t commitTime = 0;
+            LocalSaveStats stats;
+        };
+        std::map<std::string, CachedStats> m_statsCache;
     };
 
 } // namespace Storage

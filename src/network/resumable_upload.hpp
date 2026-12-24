@@ -74,7 +74,6 @@ namespace Network {
         static std::string buildStatusQueryRangeHeader(uint64_t totalSize);
         static std::string extractHeaderCaseInsensitive(std::string_view rawHeaders, std::string_view headerName);
         static bool parseRangeAckOffset(std::string_view rangeHeader, uint64_t& outNextOffset) noexcept;
-        static std::string extractJsonStringField(std::string_view json, std::string_view key);
 
         static ResumableUploadResult execute(
             std::string_view filePath,

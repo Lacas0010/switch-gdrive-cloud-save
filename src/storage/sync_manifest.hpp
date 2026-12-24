@@ -1,5 +1,6 @@
 #pragma once
 #include "../common.hpp"
+#include "../utils/app_paths.hpp"
 #include <cstdint>
 #include <ctime>
 #include <map>
@@ -20,11 +21,12 @@ namespace Storage {
         std::time_t lastSyncedModifiedTime = 0;
         uint64_t lastUncompressedSize = 0;
         uint64_t lastZipSize = 0;
+        bool historyPending = false; // O principal foi enviado, mas a cópia no histórico falhou
     };
 
     class SyncManifest {
     public:
-        explicit SyncManifest(std::string manifestPath = "sdmc:/config/gdrive-sync/manifest.json");
+        explicit SyncManifest(std::string manifestPath = Utils::AppPaths::file("manifest.json"));
         ~SyncManifest() = default;
 
         bool load();
@@ -38,7 +40,6 @@ namespace Storage {
 
     private:
         bool saveLocked() const;
-        static std::string jsonEscape(std::string_view s);
 
         mutable std::mutex m_mutex;
         std::string m_manifestPath;

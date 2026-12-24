@@ -10,22 +10,38 @@ namespace Storage {
 
     class ZipUtil {
     public:
-        // Callback para relatar progresso da compactação e permitir cancelamento gracioso
-        using ProgressCallback = std::function<void(std::string_view currentFile, float progress)>;
+        // Estimativa do journal do Horizon OS: blocos de 16 KB mais metadados por arquivo
+        static constexpr uint64_t kSaveBlockBytes = 16ULL * 1024ULL;
+        static constexpr uint64_t kSaveFileOverheadBytes = 32ULL * 1024ULL;
 
-        // Compacta recursivamente o conteudo de sourceDir para outZipPath
+        struct ZipInfo {
+            uint64_t files = 0;
+            uint64_t directories = 0;
+            uint64_t bytes = 0;        // Total descomprimido
+            uint64_t journalBytes = 0; // Journal necessário para extrair tudo em um único commit
+        };
+
+        // Commits intermediários para conteúdo maior que o journal do save
+        struct CommitPlan {
+            uint64_t maxBytes = 0;
+            std::function<bool()> commit;
+        };
+
+        // Compacta sourceDir (com as pastas vazias). Falha se qualquer arquivo não puder ser lido.
         static bool zipDirectory(
             std::string_view sourceDir,
             std::string_view outZipPath,
             const std::atomic<bool>* cancelToken = nullptr,
-            ProgressCallback onProgress = nullptr
+            std::string* outError = nullptr
         );
 
-        // Descompacta um arquivo ZIP para targetDir com validação estrita anti-Zip Slip
+        // Extrai um ZIP conferindo caminho, tamanho e CRC32 de cada arquivo, inclusive depois de gravado
         static bool unzipToDirectory(
             std::string_view zipPath,
             std::string_view targetDir,
-            const std::atomic<bool>* cancelToken = nullptr
+            const std::atomic<bool>* cancelToken = nullptr,
+            const CommitPlan* plan = nullptr,
+            std::string* outError = nullptr
         );
 
         // Valida caminho de entrada de arquivo PKZIP contra path traversal (Zip Slip)
@@ -38,27 +54,26 @@ namespace Storage {
             std::string& outSafePath
         );
 
-        // Apaga recursivamente todos os arquivos e subpastas dentro de dirPath
+        // Apaga tudo dentro de dirPath; false se algo não pôde ser apagado
         static bool cleanDirectory(std::string_view dirPath);
 
-        // Lista arquivos recursivamente
-        static void listFilesRecursive(
+        // Lista arquivos recursivamente; false se alguma pasta ou arquivo não pôde ser lido.
+        // emptyDirs (opcional) recebe as pastas sem conteúdo, que precisam constar no ZIP.
+        static bool listFilesRecursive(
             std::string_view baseDir,
             std::string_view subDir,
-            std::vector<std::string>& fileList
+            std::vector<std::string>& fileList,
+            std::vector<std::string>* emptyDirs = nullptr
         );
 
         // Calcula CRC32 do arquivo em blocos de 32 KB
-        static bool calculateFileCrc32(std::string_view filePath, u32& outCrc);
+        static bool calculateFileCrc32(std::string_view filePath, u32& outCrc, uint64_t* outBytes = nullptr);
 
-        // Inspeciona o diretório central de um ZIP para somar tamanho descomprimido sem extrair
-        static bool inspectZipUncompressedSize(
-            std::string_view zipPath,
-            uint64_t& outUncompressedBytes,
-            uint64_t& outFileCount
-        );
+        // Lê só o diretório central: quantidades e tamanhos sem descomprimir nada
+        static bool inspectZip(std::string_view zipPath, ZipInfo& out, std::string* outError = nullptr);
 
-        // Calcula SHA-256 e CRC32 de um diretório em passe único de streaming (buffer 64 KB)
+        // Calcula SHA-256 e CRC32 de um diretório em passe único de streaming (buffer 64 KB).
+        // Se falhar com outFileCount > 0, havia arquivos, mas nem todos puderam ser lidos.
         static bool calculateDirectoryDigest(
             std::string_view dirPath,
             std::string& outSha256Hex,
@@ -91,7 +106,8 @@ namespace Storage {
             uint64_t* outUncompressedBytes = nullptr,
             uint64_t* outFileCount = nullptr,
             std::string* outError = nullptr,
-            const std::atomic<bool>* cancelToken = nullptr
+            const std::atomic<bool>* cancelToken = nullptr,
+            bool allowEmpty = false
         );
 
         static std::string formatCrc32Hex(u32 crc);

@@ -46,6 +46,11 @@ namespace UI {
         ScreenRestore& getScreenRestore() noexcept { return m_screenRestore; }
 
     private:
+        Core::SyncEngine& beginOperation() noexcept;
+        void goToMain();
+        void requestForcedUpload();
+        void onRestoreAction(RestoreTouchAction action);
+        void openSelectedGameVersions();
         void activateMainCard(int sel);
         void activateSettingsOption(int option);
         uint64_t computeCompositeStaticKey(Core::Screen curScreen) const;
@@ -72,6 +77,9 @@ namespace UI {
         ScreenMain m_screenMain;
         ScreenSelect m_screenSelect;
         ScreenRestore m_screenRestore;
+
+        bool m_versionsFromCloud = false; // De onde a lista de versões foi aberta
+        bool m_forceUploadArmed = false; // Primeiro toque em "Enviar mesmo assim" já ocorreu
 
         int m_settingsOption;
         FocusLerp m_settingsFocusLerp;

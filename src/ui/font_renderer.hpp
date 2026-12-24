@@ -26,7 +26,6 @@ namespace UI {
 
         bool init();
         void close();
-        bool isReady() const noexcept { return m_fontReady; }
 
         static uint32_t decodeUtf8(const char*& ptr, const char* end) noexcept;
         const CachedGlyph* getGlyph(uint32_t codepoint, int pixelHeight);

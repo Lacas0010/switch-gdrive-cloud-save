@@ -1,22 +1,12 @@
 #include "catch.hpp"
+#include "fake_save_fs.hpp"
 #include "switch_test_hooks.hpp"
 #include "core/safety_guards.hpp"
 #include "storage/space_guard.hpp"
 #include "storage/save_manager.hpp"
 #include "storage/zip_util.hpp"
-#include <cstdio>
-#include <fstream>
 #include <string>
 #include <vector>
-#include <sys/stat.h>
-
-#if defined(_WIN32)
-#include <direct.h>
-#define MKDIR_SG(p) _mkdir(p)
-#else
-#include <unistd.h>
-#define MKDIR_SG(p) mkdir(p, 0777)
-#endif
 
 namespace {
 
@@ -41,19 +31,6 @@ namespace {
         bool m_sdmcOk;
         bool m_saveOk;
     };
-
-    void writeTestFile(const std::string& path, const std::string& content) {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        REQUIRE(out.is_open());
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.close();
-    }
-
-    std::string readTestFile(const std::string& path) {
-        std::ifstream in(path, std::ios::binary);
-        if (!in.is_open()) return "";
-        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    }
 
     int triggerEarlyReturnWithSleepGuard() {
         Core::AutoSleepGuard guard;
@@ -167,73 +144,38 @@ TEST_CASE("SpaceGuard - Orcamento de Espaco e Conteiners Fixos", "[safety][space
     }
 }
 
-TEST_CASE("ZipUtil & SaveManager - Inspecao PKZIP e Aborto Nao-Destrutivo", "[safety][restore]") {
-    std::string root = "tests_tmp_safety";
-    Storage::ZipUtil::cleanDirectory(root);
-    MKDIR_SG(root.c_str());
+TEST_CASE("SaveManager - Falta de espaco aborta sem tocar no save", "[safety][restore]") {
+    using namespace TestFs;
+    FakeSaveFs save("tests_tmp_safety");
+    const auto key = account(0x0100F2C0115B6000ULL, 0xA);
+    save.add(key, {{"original.sav", "INTACT_USER_PROGRESS_V1"}});
+    writeFile("tests_tmp_safety/src/slot1.sav", std::string(12000, 'A'));
+    writeFile("tests_tmp_safety/src/sub/meta.dat", std::string(8000, 'B'));
+    const std::string zip = "tests_tmp_safety/in.zip";
+    REQUIRE(Storage::ZipUtil::zipDirectory("tests_tmp_safety/src", zip));
 
-    std::string srcCloudDir = root + "/cloud_src";
-    std::string saveDir = root + "/save_target";
-    std::string backupDir = root + "/backups";
-    MKDIR_SG(srcCloudDir.c_str());
-    MKDIR_SG((srcCloudDir + "/sub").c_str());
-    MKDIR_SG(saveDir.c_str());
-    MKDIR_SG(backupDir.c_str());
+    Storage::ZipUtil::ZipInfo info;
+    REQUIRE(Storage::ZipUtil::inspectZip(zip, info));
+    REQUIRE(info.files == 2ULL);
+    REQUIRE(info.bytes == 20000ULL);
 
-    std::string payloadA(12000, 'A');
-    std::string payloadB(8000, 'B');
-    writeTestFile(srcCloudDir + "/slot1.sav", payloadA);
-    writeTestFile(srcCloudDir + "/sub/meta.dat", payloadB);
+    const FakeSpaceProvider crampedSave(128ULL * 1024ULL * 1024ULL, 1024ULL);
+    auto res = Storage::SaveManager::restoreSaveFromZip(key, zip, nullptr, &crampedSave);
+    REQUIRE_FALSE(res.success);
+    REQUIRE(res.errorMessage.find("save:/") != std::string::npos);
+    REQUIRE(save.commitCount == 0);
 
-    std::string incomingZip = root + "/incoming.zip";
-    REQUIRE(Storage::ZipUtil::zipDirectory(srcCloudDir, incomingZip));
+    const FakeSpaceProvider crampedSd(1024ULL, 64ULL * 1024ULL * 1024ULL);
+    res = Storage::SaveManager::restoreSaveFromZip(key, zip, nullptr, &crampedSd);
+    REQUIRE_FALSE(res.success);
+    REQUIRE(res.errorMessage.find("sdmc:/") != std::string::npos);
+    REQUIRE(save.content(key, "original.sav") == "INTACT_USER_PROGRESS_V1");
 
-    SECTION("inspectZipUncompressedSize soma exatamente o tamanho descomprimido de múltiplos arquivos") {
-        uint64_t totalUncomp = 0;
-        uint64_t fileCount = 0;
-        REQUIRE(Storage::ZipUtil::inspectZipUncompressedSize(incomingZip, totalUncomp, fileCount));
-        REQUIRE(fileCount == 2ULL);
-        REQUIRE(totalUncomp == 20000ULL);
-    }
-
-    SECTION("SaveManager::restoreSaveToDirectory aborta sem tocar no save original quando falta espaco") {
-        writeTestFile(saveDir + "/original.sav", "INTACT_USER_PROGRESS_V1");
-
-        // save:/ com apenas 1 KB livre e ~23 bytes substituiveis -> menor que 20000 + 256 KB
-        FakeSpaceProvider crampedSave(128ULL * 1024ULL * 1024ULL, 1024ULL);
-        auto res = Storage::SaveManager::restoreSaveToDirectory(
-            0x0100F2C0115B6000ULL,
-            incomingZip,
-            saveDir,
-            backupDir,
-            &crampedSave
-        );
-
-        REQUIRE_FALSE(res.success);
-        REQUIRE(res.errorMessage.find("save:/") != std::string::npos);
-        // Prova que nenhum arquivo em saveDir foi apagado ou alterado
-        REQUIRE(readTestFile(saveDir + "/original.sav") == "INTACT_USER_PROGRESS_V1");
-        REQUIRE(readTestFile(saveDir + "/slot1.sav").empty());
-    }
-
-    SECTION("SaveManager::restoreSaveToDirectory restaura quando ha espaco suficiente") {
-        writeTestFile(saveDir + "/original.sav", "OLD_PROGRESS");
-
-        FakeSpaceProvider plentySpace(256ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
-        auto res = Storage::SaveManager::restoreSaveToDirectory(
-            0x0100F2C0115B6000ULL,
-            incomingZip,
-            saveDir,
-            backupDir,
-            &plentySpace
-        );
-
-        REQUIRE(res.success);
-        REQUIRE(res.restoredFilesCount == 2);
-        REQUIRE(readTestFile(saveDir + "/slot1.sav") == payloadA);
-        REQUIRE(readTestFile(saveDir + "/sub/meta.dat") == payloadB);
-        REQUIRE(readTestFile(saveDir + "/original.sav").empty());
-    }
-
-    Storage::ZipUtil::cleanDirectory(root);
+    const FakeSpaceProvider plenty(256ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+    res = Storage::SaveManager::restoreSaveFromZip(key, zip, nullptr, &plenty);
+    REQUIRE(res.success);
+    REQUIRE(res.restoredFilesCount == 2U);
+    REQUIRE(save.content(key, "slot1.sav") == std::string(12000, 'A'));
+    REQUIRE(save.content(key, "sub/meta.dat") == std::string(8000, 'B'));
+    REQUIRE(save.content(key, "original.sav").empty());
 }

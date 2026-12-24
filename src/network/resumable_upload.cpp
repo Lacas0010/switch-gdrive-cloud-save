@@ -1,4 +1,5 @@
 #include "resumable_upload.hpp"
+#include "../utils/json.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -120,22 +121,6 @@ namespace Network {
         return true;
     }
 
-    std::string ResumableUpload::extractJsonStringField(std::string_view json, std::string_view key) {
-        std::string pattern = "\"" + std::string(key) + "\"";
-        size_t pos = json.find(pattern);
-        if (pos == std::string_view::npos) return "";
-
-        size_t colon = json.find(':', pos + pattern.size());
-        if (colon == std::string_view::npos) return "";
-
-        size_t start = json.find_first_not_of(" \t\r\n", colon + 1);
-        if (start == std::string_view::npos || json[start] != '"') return "";
-
-        size_t end = json.find('"', start + 1);
-        if (end == std::string_view::npos) return "";
-        return std::string(json.substr(start + 1, end - start - 1));
-    }
-
     ResumableUploadResult ResumableUpload::execute(
         std::string_view filePath,
         const ResumableInitRequest& initReq,
@@ -235,7 +220,7 @@ namespace Network {
             if (!chunkResp.networkError && isSuccessStatus(chunkResp.httpStatus)) {
                 result.success = true;
                 result.bytesUploaded = totalSize;
-                result.fileId = extractJsonStringField(chunkResp.body, "id");
+                result.fileId = Utils::Json::memberText(chunkResp.body, "id");
                 if (onProgress) {
                     onProgress(1.0f, static_cast<size_t>(totalSize), static_cast<size_t>(totalSize));
                 }
@@ -293,7 +278,7 @@ namespace Network {
             if (!probeResp.networkError && isSuccessStatus(probeResp.httpStatus)) {
                 result.success = true;
                 result.bytesUploaded = totalSize;
-                result.fileId = extractJsonStringField(probeResp.body, "id");
+                result.fileId = Utils::Json::memberText(probeResp.body, "id");
                 if (onProgress) {
                     onProgress(1.0f, static_cast<size_t>(totalSize), static_cast<size_t>(totalSize));
                 }

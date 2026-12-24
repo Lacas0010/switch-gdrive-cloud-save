@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <ctime>
 #include <string>
 #include <string_view>
@@ -24,6 +25,12 @@ namespace Utils {
 
         // Obtém o timestamp UTC atual do sistema
         static std::time_t getNowUtc() noexcept;
+
+        // Relógio fixo para os testes (0 = relógio do sistema)
+        static std::atomic<std::time_t>& fixedNowRef() noexcept {
+            static std::atomic<std::time_t> now{0};
+            return now;
+        }
     };
 
 } // namespace Utils

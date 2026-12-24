@@ -97,8 +97,8 @@ def build_common_include_and_link_args(
             link_args.append(dll)
         if has_sys_curl:
             link_args.append("-lcurl")
-        if os.name != "nt":
-            link_args.append("-pthread")
+        # No Windows, embute a libstdc++: test_memory.cpp troca o operator new do programa inteiro
+        link_args.append("-pthread" if os.name != "nt" else "-static")
 
     return inc_args, link_args
 
@@ -182,7 +182,7 @@ def run_catch2_target(
         return run_res.returncode == 0
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest", "tests_tmp_stage1_zip", "tests_tmp_stage1_manifest", "tests_tmp_stage3", "tests_tmp_optimizations", "tests_tmp_zipslip", "tests_tmp_tls"):
+        for leftover in ("tests_tmp_zip", "tests_tmp_rollback", "tests_tmp_updater", "tests_tmp_safety", "tests_tmp_sync", "tests_tmp_resumable", "tests_tmp_sync_crc", "tests_tmp_sync_manifest", "tests_tmp_stage1_zip", "tests_tmp_stage1_manifest", "tests_tmp_stage3", "tests_tmp_optimizations", "tests_tmp_zipslip", "tests_tmp_tls", "tests_tmp_savefs", "tests_tmp_engine", "tests_tmp_ui"):
             for base in (repo_root, unit_dir):
                 p = os.path.join(base, leftover)
                 if os.path.exists(p):
@@ -200,7 +200,6 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(unit_dir, "test_main.cpp"),
         os.path.join(unit_dir, "test_timestamp.cpp"),
         os.path.join(unit_dir, "test_crc32_zip.cpp"),
-        os.path.join(unit_dir, "test_sync_decision.cpp"),
         os.path.join(unit_dir, "test_rollback.cpp"),
         os.path.join(unit_dir, "test_updater.cpp"),
         os.path.join(unit_dir, "test_safety_guards.cpp"),
@@ -212,8 +211,15 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(unit_dir, "test_optimizations.cpp"),
         os.path.join(unit_dir, "test_zip_slip.cpp"),
         os.path.join(unit_dir, "test_tls_security.cpp"),
+        os.path.join(unit_dir, "test_save_fs.cpp"),
+        os.path.join(unit_dir, "test_memory.cpp"),
+        os.path.join(unit_dir, "test_engine_restore.cpp"),
+        os.path.join(unit_dir, "test_engine_backup.cpp"),
+        os.path.join(unit_dir, "test_config_oauth.cpp"),
         os.path.join(src_dir, "core", "safety_guards.cpp"),
+        os.path.join(src_dir, "core", "sync_engine.cpp"),
         os.path.join(src_dir, "core", "sync_intelligence.cpp"),
+        os.path.join(src_dir, "storage", "save_fs.cpp"),
         os.path.join(src_dir, "storage", "save_manager.cpp"),
         os.path.join(src_dir, "storage", "sha256.cpp"),
         os.path.join(src_dir, "storage", "space_guard.cpp"),
@@ -221,35 +227,29 @@ def run_stage2_unit_tests(cxx: str, repo_root: str) -> bool:
         os.path.join(src_dir, "storage", "zip_util.cpp"),
         os.path.join(src_dir, "network", "curl_session.cpp"),
         os.path.join(src_dir, "network", "drive_client.cpp"),
+        os.path.join(src_dir, "network", "http_transport.cpp"),
+        os.path.join(src_dir, "network", "oauth_manager.cpp"),
         os.path.join(src_dir, "network", "resumable_upload.cpp"),
         os.path.join(src_dir, "network", "updater.cpp"),
         os.path.join(src_dir, "ui", "font_renderer.cpp"),
+        os.path.join(src_dir, "utils", "atomic_file.cpp"),
+        os.path.join(src_dir, "utils", "json.cpp"),
         os.path.join(src_dir, "utils", "time_util.cpp"),
         os.path.join(src_dir, "utils", "title_resolver.cpp"),
         os.path.join(src_dir, "utils", "log.cpp"),
     ]
 
+    # A suíte da interface usa o app inteiro; só o atualizador e as capas são simulados
+    ui_only_stubs = {"updater.cpp", "texture_cache.cpp", "main.cpp"}
     ui_cache_sources = [
         os.path.join(unit_dir, "test_main.cpp"),
         os.path.join(unit_dir, "test_ui_static_cache.cpp"),
-        os.path.join(src_dir, "core", "sync_intelligence.cpp"),
-        os.path.join(src_dir, "storage", "sha256.cpp"),
-        os.path.join(src_dir, "storage", "sync_manifest.cpp"),
-        os.path.join(src_dir, "storage", "zip_util.cpp"),
-        os.path.join(src_dir, "ui", "icons.cpp"),
-        os.path.join(src_dir, "ui", "font_renderer.cpp"),
-        os.path.join(src_dir, "ui", "screen_main.cpp"),
-        os.path.join(src_dir, "ui", "screen_select.cpp"),
-        os.path.join(src_dir, "ui", "screen_restore.cpp"),
-        os.path.join(src_dir, "ui", "ui_manager.cpp"),
-        os.path.join(src_dir, "utils", "time_util.cpp"),
-        os.path.join(src_dir, "utils", "title_resolver.cpp"),
-        os.path.join(src_dir, "utils", "log.cpp"),
+        *[f for f in collect_src_cpp_files(src_dir) if os.path.basename(f) not in ui_only_stubs],
     ]
 
     targets: List[Tuple[str, List[str], List[str]]] = [
-        ("unit_core", core_sources, ["-DUPDATER_NO_CURL", "-DTITLE_RESOLVER_NO_CURL"]),
-        ("unit_ui_cache", ui_cache_sources, ["-DTITLE_RESOLVER_NO_CURL"]),
+        ("unit_core", core_sources, ["-DUPDATER_NO_CURL"]),
+        ("unit_ui_cache", ui_cache_sources, ["-DUPDATER_NO_CURL"]),
     ]
 
     for name, sources, defines in targets:

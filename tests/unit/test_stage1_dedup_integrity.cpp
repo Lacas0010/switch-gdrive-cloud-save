@@ -256,7 +256,7 @@ TEST_CASE("UploadGuard - Deduplicacao SHA-256, Anti-Corrupcao e --force", "[stag
         auto res = Core::evaluateUploadGuard(in);
         REQUIRE(res.decision == Core::UploadGuardDecision::BLOCK_SIZE_DROP);
         REQUIRE(res.dropRatio > 0.30);
-        REQUIRE(res.reason.find("--force") != std::string::npos);
+        REQUIRE(res.reason.find("Queda brusca") != std::string::npos);
     }
 
     SECTION("4. Mesmo save > 30% menor executado com --force permite upload") {

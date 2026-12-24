@@ -1,35 +1,13 @@
 #include "title_resolver.hpp"
 #include "log.hpp"
-#if defined(HAS_LIBCURL_HEADER) && !defined(TITLE_RESOLVER_NO_CURL)
-#include "../network/curl_session.hpp"
-#endif
 #include <array>
 #include <cctype>
 #include <cstdio>
 #include <ctime>
-#include <sys/stat.h>
-
-#if defined(_WIN32)
-#include <direct.h>
-#define MKDIR_TR(p) _mkdir(p)
-#else
-#define MKDIR_TR(p) mkdir(p, 0777)
-#endif
 
 namespace Utils {
 
     namespace {
-        void ensureParentDirs(const std::string& filePath) {
-            for (size_t i = 0; i < filePath.size(); ++i) {
-                if (filePath[i] == '/' || filePath[i] == '\\') {
-                    if (i > 0 && filePath[i - 1] != ':') {
-                        std::string sub = filePath.substr(0, i);
-                        MKDIR_TR(sub.c_str());
-                    }
-                }
-            }
-        }
-
         void appendUtf8Codepoint(uint32_t cp, std::string& out, size_t maxBytes) {
             char tmp[4];
             size_t len = 0;
@@ -64,20 +42,6 @@ namespace Utils {
             return -1;
         }
 
-        std::string jsonEscape(std::string_view s) {
-            std::string out;
-            out.reserve(s.size());
-            for (char c : s) {
-                if (c == '"' || c == '\\') {
-                    out.push_back('\\');
-                    out.push_back(c);
-                } else if (static_cast<unsigned char>(c) >= 0x20U) {
-                    out.push_back(c);
-                }
-            }
-            return out;
-        }
-
         bool parseTitleDbFileStreaming(
             const std::string& filePath,
             std::unordered_map<std::string, std::string>& outMap
@@ -100,72 +64,6 @@ namespace Utils {
             return parser.addedCount() > 0U;
         }
 
-#if defined(HAS_LIBCURL_HEADER) && !defined(TITLE_RESOLVER_NO_CURL)
-        struct CurlStreamParserCtx {
-            TitleDbStreamParser* parser = nullptr;
-            size_t bytesReceived = 0;
-            static constexpr size_t kMaxStreamBytes = 64U * 1024U * 1024U;
-        };
-
-        static size_t curlWriteTitleDbStreamCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-            const size_t total = size * nmemb;
-            auto* ctx = static_cast<CurlStreamParserCtx*>(userp);
-            if (!ctx || !ctx->parser) return 0;
-            if (ctx->bytesReceived + total > CurlStreamParserCtx::kMaxStreamBytes) {
-                return 0;
-            }
-            ctx->bytesReceived += total;
-            if (total > 0 && contents) {
-                ctx->parser->feed(std::string_view(static_cast<const char*>(contents), total));
-            }
-            return total;
-        }
-
-        bool fetchWithCurlStreaming(
-            std::string_view url,
-            std::unordered_map<std::string, std::string>& outMap
-        ) {
-            Core::UniqueCurl curl(curl_easy_init());
-            if (!curl) return false;
-
-            if (!Network::applyReusableCurlDefaults(curl.get())) {
-                return false;
-            }
-
-            std::unordered_map<std::string, std::string> streamedMap;
-            TitleDbStreamParser parser(streamedMap);
-            CurlStreamParserCtx ctx;
-            ctx.parser = &parser;
-
-            std::string urlStr(url);
-            curl_easy_setopt(curl.get(), CURLOPT_URL, urlStr.c_str());
-            curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
-            curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 5L);
-            curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
-            curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
-            curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 10L);
-            curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 20L);
-            curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "gdrive-sync/" APP_VERSION_STR);
-            curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, curlWriteTitleDbStreamCallback);
-            curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &ctx);
-
-            CURLcode rc = curl_easy_perform(curl.get());
-            long httpCode = 0;
-            curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode);
-            if (rc != CURLE_OK || ctx.bytesReceived == 0U || (httpCode != 0 && (httpCode < 200 || httpCode >= 300))) {
-                return false;
-            }
-
-            parser.finish();
-            if (parser.addedCount() == 0U) {
-                return false;
-            }
-            for (auto& [k, v] : streamedMap) {
-                outMap[k] = std::move(v);
-            }
-            return true;
-        }
-#endif
     } // namespace
 
     TitleDbStreamParser::TitleDbStreamParser(std::unordered_map<std::string, std::string>& targetMap)
@@ -488,11 +386,9 @@ namespace Utils {
 
     TitleResolver::TitleResolver(
         std::string customTitlesPath,
-        std::string cachePath,
-        std::string remoteUrl
+        std::string cachePath
     ) : m_customTitlesPath(std::move(customTitlesPath)),
-        m_cachePath(std::move(cachePath)),
-        m_remoteUrl(std::move(remoteUrl)) {
+        m_cachePath(std::move(cachePath)) {
         loadDefaultsIfEmpty();
     }
 
@@ -546,16 +442,6 @@ namespace Utils {
         return norm;
     }
 
-    size_t TitleResolver::parseTitleDbJson(
-        std::string_view json,
-        std::unordered_map<std::string, std::string>& outMap
-    ) {
-        TitleDbStreamParser parser(outMap);
-        parser.feed(json);
-        parser.finish();
-        return parser.addedCount();
-    }
-
     bool TitleResolver::loadCustomTitles(std::string_view filePath) {
         std::unordered_map<std::string, std::string> parsed;
         if (!parseTitleDbFileStreaming(std::string(filePath), parsed)) return false;
@@ -574,116 +460,6 @@ namespace Utils {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& [k, v] : parsed) {
             m_dbTitles[k] = std::move(v);
-        }
-        return true;
-    }
-
-    bool TitleResolver::saveCacheAtomic(std::string_view filePath) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return saveCacheAtomicLocked(std::string(filePath));
-    }
-
-    bool TitleResolver::saveCacheAtomicLocked(const std::string& filePath) const {
-        if (filePath.empty()) return false;
-        ensureParentDirs(filePath);
-        std::string tmpPath = filePath + ".tmp";
-        std::string bakPath = filePath + ".bak";
-        std::remove(tmpPath.c_str());
-
-        bool renamed = false;
-        auto tmpGuard = Core::makeScopeGuard([&]() {
-            if (!renamed) {
-                std::remove(tmpPath.c_str());
-            }
-        });
-
-        {
-            auto fp = Core::openFile(tmpPath.c_str(), "wb");
-            if (!fp) return false;
-
-            std::fprintf(fp.get(), "{\n");
-            size_t idx = 0;
-            for (const auto& [tid, title] : m_dbTitles) {
-                std::fprintf(
-                    fp.get(),
-                    "  \"%s\": \"%s\"%s\n",
-                    jsonEscape(tid).c_str(),
-                    jsonEscape(title).c_str(),
-                    (idx + 1U < m_dbTitles.size()) ? "," : ""
-                );
-                ++idx;
-            }
-            std::fprintf(fp.get(), "}\n");
-            if (std::fflush(fp.get()) != 0 || std::ferror(fp.get())) {
-                return false;
-            }
-        }
-
-        std::remove(bakPath.c_str());
-        bool movedOrig = (std::rename(filePath.c_str(), bakPath.c_str()) == 0);
-        if (std::rename(tmpPath.c_str(), filePath.c_str()) != 0) {
-            if (movedOrig) {
-                std::rename(bakPath.c_str(), filePath.c_str());
-            }
-            return false;
-        }
-        renamed = true;
-        std::remove(bakPath.c_str());
-        return true;
-    }
-
-    bool TitleResolver::refreshRemoteCacheIfStale(int maxAgeSeconds, RemoteFetchFn customFetcher) {
-        std::string cachePath;
-        std::string remoteUrl;
-        bool hasCachedData = false;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            cachePath = m_cachePath;
-            remoteUrl = m_remoteUrl;
-            hasCachedData = !m_dbTitles.empty();
-        }
-
-        if (!cachePath.empty() && hasCachedData && maxAgeSeconds > 0) {
-            struct stat st{};
-            if (stat(cachePath.c_str(), &st) == 0 && st.st_size > 0) {
-                std::time_t now = std::time(nullptr);
-                if (now >= st.st_mtime && (now - st.st_mtime) < static_cast<std::time_t>(maxAgeSeconds)) {
-                    return true;
-                }
-            }
-        }
-
-        if (remoteUrl.empty()) {
-            return hasCachedData;
-        }
-
-        std::unordered_map<std::string, std::string> parsed;
-        if (customFetcher) {
-            std::string body;
-            if (!customFetcher(remoteUrl, body) || body.empty()) {
-                return hasCachedData;
-            }
-            if (parseTitleDbJson(body, parsed) == 0U) {
-                return hasCachedData;
-            }
-        } else {
-#if defined(HAS_LIBCURL_HEADER) && !defined(TITLE_RESOLVER_NO_CURL)
-            if (!fetchWithCurlStreaming(remoteUrl, parsed) || parsed.empty()) {
-                return hasCachedData;
-            }
-#else
-            return hasCachedData;
-#endif
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            for (auto& [k, v] : parsed) {
-                m_dbTitles[k] = std::move(v);
-            }
-            if (!m_cachePath.empty()) {
-                saveCacheAtomicLocked(m_cachePath);
-            }
         }
         return true;
     }
@@ -720,16 +496,6 @@ namespace Utils {
             normId = std::string(titleIdHex);
         }
         return resolveName(normId) + " [" + normId + "]";
-    }
-
-    size_t TitleResolver::customCount() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_customTitles.size();
-    }
-
-    size_t TitleResolver::cacheCount() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_dbTitles.size();
     }
 
 } // namespace Utils

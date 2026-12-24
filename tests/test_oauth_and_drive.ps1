@@ -47,7 +47,8 @@ $accessToken = $tokenResponse.access_token
 
 # 3. Master Folder Validation
 Write-Host "`n-- Testing Master Folder (Switch Saves) --" -ForegroundColor Yellow
-$masterFolderId = "1iBI62ogUBd7l0YmsHoRhdG29S0_cdwXV"
+$masterFolderId = $cfg.folder_id
+Assert-Test "Folder ID Configured" (-not [string]::IsNullOrEmpty($masterFolderId)) "folder_id vazio: abra o app uma vez para criar a pasta"
 $folderJson = & curl.exe -s -H "Authorization: Bearer $accessToken" "https://www.googleapis.com/drive/v3/files/$masterFolderId`?fields=id,name,trashed"
 $folderObj = $folderJson | ConvertFrom-Json
 

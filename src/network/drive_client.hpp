@@ -1,12 +1,15 @@
 #pragma once
 #include "../common.hpp"
+#include "http_transport.hpp"
 #include <atomic>
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Network {
@@ -23,6 +26,7 @@ namespace Network {
         bool hasAppSha256 = false;
         uint64_t appUncompressedSize = 0;
         std::string appSourceDevice;
+        std::string owner; // UID do perfil (32 hex) ou "DEVICE". Vazio nos arquivos antigos (save_<TID>.zip), que não identificam o perfil
     };
 
     struct DriveSnapshotVersion {
@@ -36,63 +40,55 @@ namespace Network {
         std::string formattedUtcTime;
     };
 
+    struct SaveUpload {
+        u64 titleId = 0;
+        std::string owner;
+        std::string zipPath;
+        u32 crc32 = 0;
+        std::string sha256Hex;
+        uint64_t uncompressedSize = 0;
+        std::time_t timestampUtc = 0;
+    };
+
+    struct SaveUploadResult {
+        bool rootUploaded = false;    // Arquivo principal atualizado
+        bool historyUploaded = false; // Versão correspondente guardada no histórico
+        std::string rootFileId;
+        std::string snapshotFileId;
+        std::string errorMessage;
+
+        bool success() const noexcept { return rootUploaded && historyUploaded; }
+    };
+
     class DriveClient {
     public:
-        using ProgressCallback = std::function<void(float progress, size_t currentBytes, size_t totalBytes)>;
+        using ProgressCallback = HttpProgressFn;
 
-        DriveClient();
-        ~DriveClient();
+        explicit DriveClient(std::unique_ptr<IHttpTransport> transport = makeCurlTransport());
+        ~DriveClient() = default;
 
         // Configuração e credenciais
         bool loadConfig();
         bool saveConfig();
-        bool isConfigured() const noexcept;
+        bool isConfigured() const;
 
         const std::string& getFolderName() const noexcept { return m_folderName; }
-        void setFolderName(std::string_view name) {
-            if (m_folderName != name) {
-                m_folderName = name;
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_rootFolderVerified = false;
-                m_folderCache.clear();
-            }
-        }
         const std::string& getClientId() const noexcept { return m_clientId; }
-        void setClientId(std::string_view id) { m_clientId = id; }
         const std::string& getClientSecret() const noexcept { return m_clientSecret; }
-        void setClientSecret(std::string_view secret) { m_clientSecret = secret; }
-        const std::string& getAccessToken() const noexcept { return m_accessToken; }
-        const std::string& getRefreshToken() const noexcept { return m_refreshToken; }
-        void setAccessToken(std::string_view token) {
-            m_accessToken = token;
-            m_tokenExpiresAt.store(0, std::memory_order_relaxed);
-        }
-        void setRefreshToken(std::string_view token) {
-            m_refreshToken = token;
-            invalidateSessionCaches();
-        }
-        void setFolderId(std::string_view id) {
-            m_folderId = id;
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_rootFolderVerified = false;
-            m_folderCache.clear();
-        }
-        void invalidateSessionCaches() noexcept;
+
+        // Grava os tokens de um novo pareamento
+        void setCredentials(std::string_view accessToken, std::string_view refreshToken);
+
         int getMaxSnapshots() const noexcept { return m_maxSnapshots; }
-        void setMaxSnapshots(int maxSnapshots) noexcept { m_maxSnapshots = (maxSnapshots < 0) ? 0 : maxSnapshots; }
         int getMaxWeeklySnapshots() const noexcept { return m_maxWeeklySnapshots; }
-        void setMaxWeeklySnapshots(int maxWeekly) noexcept { m_maxWeeklySnapshots = (maxWeekly < 0) ? 0 : maxWeekly; }
         bool isDryRunEnabled() const noexcept { return m_dryRun; }
         void setDryRunEnabled(bool dryRun) noexcept { m_dryRun = dryRun; }
         double getMaxSizeDropRatio() const noexcept { return m_maxSizeDropRatio; }
-        void setMaxSizeDropRatio(double ratio) noexcept {
-            m_maxSizeDropRatio = (ratio < 0.0) ? 0.0 : (ratio > 1.0 ? 1.0 : ratio);
-        }
         bool isForceUploadEnabled() const noexcept { return m_forceUpload; }
         void setForceUploadEnabled(bool force) noexcept { m_forceUpload = force; }
 
         // Teste de conectividade com a API
-        bool testConnection(std::string* outError = nullptr);
+        bool testConnection(std::string* outError = nullptr, const std::atomic<bool>* cancelToken = nullptr);
 
         // Renovação automática de access token (com cache de expiração em sessão)
         bool refreshAccessToken(
@@ -101,46 +97,17 @@ namespace Network {
             bool forceRefresh = false
         );
 
-        // Navegação de pastas no Google Drive
-        std::string ensureFolderExists(
-            std::string_view folderName,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-        std::string ensureSubFolderExists(
-            std::string_view folderName,
-            std::string_view parentFolderId,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-
-        // Upload em Lockstep: Raiz Mutável (POST/PATCH) e Snapshot Append-Only Imutável
-        bool uploadSaveLockstep(
-            u64 titleId,
-            std::string_view accountUid,
-            std::string_view zipFilePath,
-            u32 crc32,
-            std::time_t timestampUtc,
+        // Atualiza Switch Saves/save_<TID>_<dono>.zip e guarda a mesma versão em <TID>/<dono>/
+        SaveUploadResult uploadSave(
+            const SaveUpload& upload,
             const std::atomic<bool>* cancelToken = nullptr,
-            ProgressCallback onProgress = nullptr,
-            std::string* outError = nullptr,
-            uint64_t uncompressedSize = 0,
-            std::string* outRootFileId = nullptr,
-            std::string* outSnapshotFileId = nullptr,
-            std::string_view sha256Hex = ""
+            ProgressCallback onProgress = nullptr
         );
 
-        // Remove arquivo ou snapshot excedente no Google Drive (Garbage Collection)
-        bool deleteFile(
-            std::string_view fileId,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
+        // Move arquivo excedente para a lixeira do Google Drive
+        bool trashFile(std::string_view fileId, const std::atomic<bool>* cancelToken = nullptr);
 
-        // Move arquivo excedente para a lixeira do Google Drive (PATCH {"trashed": true})
-        bool trashFile(
-            std::string_view fileId,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-
-        // Download de arquivo do Google Drive em blocos de 32 KB com checagem de cancelamento
+        // Download em streaming direto para o cartão SD
         bool downloadFile(
             std::string_view fileId,
             std::string_view destinationPath,
@@ -149,63 +116,61 @@ namespace Network {
             std::string* outError = nullptr
         );
 
-        // Listagem de saves para restauração
-        std::vector<DriveFileInfo> listDriveSaves(
+        // As listagens retornam false em qualquer falha: nunca uma lista parcial ou vazia por erro.
+        // Pasta inexistente é uma lista vazia válida; consultar não cria pastas.
+        bool listDriveSaves(
+            std::vector<DriveFileInfo>& out,
             std::string* outError = nullptr,
             const std::atomic<bool>* cancelToken = nullptr
         );
-
-        // Listagem de histórico versionado para gerenciamento por jogo
-        std::vector<DriveSnapshotVersion> listGameVersions(
+        bool listGameVersions(
             u64 titleId,
-            std::string_view accountUid,
+            std::string_view owner,
+            std::vector<DriveSnapshotVersion>& out,
             std::string* outError = nullptr,
             const std::atomic<bool>* cancelToken = nullptr
         );
 
-        // Busca arquivo na pasta (incluindo recuperação automática da lixeira via PATCH)
-        std::string findFileInFolder(
-            std::string_view fileName,
-            std::string_view parentFolderId,
-            const std::atomic<bool>* cancelToken = nullptr
-        );
+        // POST de formulário para os endpoints OAuth (sem token)
+        HttpResponse postForm(std::string_view url, std::string body, const std::atomic<bool>* cancelToken = nullptr);
 
-        // Requisições HTTP base padronizadas e protegidas contra congelamento
-        std::string httpGet(
-            std::string_view url,
-            std::string_view bearerToken = "",
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-        std::string httpPost(
-            std::string_view url,
-            std::string_view postData,
-            std::string_view bearerToken = "",
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-        std::string httpPatch(
-            std::string_view url,
-            std::string_view patchJson,
-            std::string_view bearerToken = "",
-            const std::atomic<bool>* cancelToken = nullptr
-        );
-        bool httpDelete(
-            std::string_view url,
-            std::string_view bearerToken = "",
-            const std::atomic<bool>* cancelToken = nullptr
-        );
+        void sleepMs(int ms) { m_transport->sleepMs(ms); }
 
-        // Utilitários JSON e URL
-        static std::string extractJsonString(std::string_view json, std::string_view key);
         static std::string extractNextPageToken(std::string_view json);
         static std::vector<DriveFileInfo> parseDriveFilesListResponse(std::string_view json);
+        static std::string rootFileName(u64 titleId, std::string_view owner);
         static std::string urlEncode(std::string_view value);
 
     private:
-        CURL* acquireReusableEasyHandle();
+        enum class Lookup { FOUND, NOT_FOUND, FAILED };
 
-        std::mutex m_mutex;
-        std::mutex m_curlMutex;
-        Core::UniqueCurl m_easyHandle;
+        void applyEnvironmentOverrides();
+        bool saveConfigLocked();
+        std::string accessToken() const;
+        void forgetFolders();
+
+        // Requisição autenticada: renova o token em 401 e repete falhas passageiras quando é seguro repetir
+        HttpResponse api(HttpRequest request, const std::atomic<bool>* cancelToken);
+        HttpResponse apiJson(std::string method, std::string url, std::string json, const std::atomic<bool>* cancelToken);
+
+        Lookup findByName(std::string_view name, std::string_view parentId, bool folder, bool trashed,
+                          std::string& outId, std::string* outError, const std::atomic<bool>* cancelToken);
+        bool restoreFromTrash(std::string_view fileId, std::string* outError, const std::atomic<bool>* cancelToken);
+        Lookup resolveRootFolder(bool create, std::string& outId, std::string* outError, const std::atomic<bool>* cancelToken);
+        Lookup resolveSubFolder(std::string_view name, std::string_view parentId, bool create,
+                                std::string& outId, std::string* outError, const std::atomic<bool>* cancelToken);
+        bool createFolder(std::string_view name, std::string_view parentId, std::string& outId,
+                          std::string* outError, const std::atomic<bool>* cancelToken);
+        bool listFolder(std::string_view folderId, std::string_view orderBy, std::vector<DriveFileInfo>& out,
+                        std::string* outError, const std::atomic<bool>* cancelToken);
+        bool sendFile(const std::string& zipPath, std::string_view existingId, const std::string& metadataJson,
+                      const ProgressCallback& onProgress, std::string& outId, std::string& outError,
+                      const std::atomic<bool>* cancelToken);
+
+        std::unique_ptr<IHttpTransport> m_transport;
+
+        mutable std::mutex m_mutex; // Protege tokens, pastas e campos do config.json
+        std::mutex m_refreshMutex;  // Uma renovação de token por vez
         std::atomic<std::time_t> m_tokenExpiresAt{0};
         bool m_rootFolderVerified = false;
         std::unordered_map<std::string, std::string> m_folderCache;
@@ -215,21 +180,16 @@ namespace Network {
         std::string m_clientSecret;
         std::string m_accessToken;
         std::string m_refreshToken;
+
         std::string m_configFilePath;
+        std::vector<std::pair<std::string, std::string>> m_configFields; // Conteúdo original, inclusive campos desconhecidos
+        bool m_configUnreadable = false;
+
         int m_maxSnapshots = 5;
         int m_maxWeeklySnapshots = 8;
         bool m_dryRun = false;
         double m_maxSizeDropRatio = 0.30;
         bool m_forceUpload = false;
-
-        void applyEnvironmentOverrides();
-
-        // Executa requisição curl configurando timeouts e callback de cancelamento
-        CURLcode executeCurlRequest(
-            CURL* curl,
-            std::string* outResponse,
-            const std::atomic<bool>* cancelToken
-        );
     };
 
 } // namespace Network

@@ -2,19 +2,13 @@
 #include "safety_guards.hpp"
 #include "sync_intelligence.hpp"
 #include "../storage/zip_util.hpp"
+#include "../utils/app_paths.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
 #include "../utils/title_resolver.hpp"
+#include <algorithm>
 #include <cstdio>
-#include <unordered_map>
 #include <sys/stat.h>
-
-#if defined(_WIN32)
-#include <direct.h>
-#define MKDIR_S(p) _mkdir(p)
-#else
-#define MKDIR_S(p) mkdir(p, 0777)
-#endif
 
 namespace Core {
 
@@ -22,7 +16,7 @@ namespace Core {
         struct PreparedBackupResult {
             bool skip = false;
             bool allowUpload = false;
-            bool sizeDropWarningForced = false;
+            bool blockedBySizeDrop = false;
             std::string statusLog;
             u32 effectiveCrc = 0;
             std::string sha256Hex;
@@ -39,6 +33,7 @@ namespace Core {
             const Storage::ManifestEntry& manifestEntry,
             double maxSizeDropRatio,
             bool forceUpload,
+            bool ignoreUnchanged,
             const std::atomic<bool>* cancelToken
         ) {
             PreparedBackupResult out;
@@ -55,11 +50,16 @@ namespace Core {
                 fileCount,
                 cancelToken
             );
+            if (!hasDigest && fileCount > 0) {
+                // Um arquivo ilegível deixaria o backup incompleto sem ninguém perceber
+                out.statusLog = "Não foi possível ler todos os arquivos do save.";
+                return out;
+            }
 
             UploadGuardInput guardIn;
             guardIn.localFileCount = fileCount;
             guardIn.localUncompressedBytes = dirBytes;
-            guardIn.hasLocalSha256 = hasDigest;
+            guardIn.hasLocalSha256 = hasDigest && !ignoreUnchanged;
             guardIn.localSha256 = dirSha;
             guardIn.remoteRootExists = remoteRootExists;
             guardIn.maxSizeDropRatio = maxSizeDropRatio;
@@ -86,10 +86,10 @@ namespace Core {
                 return out;
             }
             if (preCheck.decision != UploadGuardDecision::ALLOW_UPLOAD) {
+                out.blockedBySizeDrop = (preCheck.decision == UploadGuardDecision::BLOCK_SIZE_DROP);
                 out.statusLog = preCheck.reason;
                 return out;
             }
-            out.sizeDropWarningForced = preCheck.sizeDropWarningForced;
             if (preCheck.sizeDropWarningForced) {
                 out.statusLog = preCheck.reason;
             }
@@ -102,8 +102,9 @@ namespace Core {
                 }
             });
 
-            if (!Storage::ZipUtil::zipDirectory(saveDir, tempZipStr, cancelToken)) {
-                out.statusLog = "Falha na compactação PKZIP do save local.";
+            std::string zipErr;
+            if (!Storage::ZipUtil::zipDirectory(saveDir, tempZipStr, cancelToken, &zipErr)) {
+                out.statusLog = "Falha na compactação do save: " + zipErr;
                 return out;
             }
 
@@ -115,7 +116,6 @@ namespace Core {
 
             uint64_t verifiedBytes = 0;
             uint64_t verifiedFiles = 0;
-            std::string zipErr;
             bool integrityOk = Storage::ZipUtil::verifyZipIntegrity(
                 tempZipStr,
                 &verifiedBytes,
@@ -123,6 +123,10 @@ namespace Core {
                 &zipErr,
                 cancelToken
             );
+            if (integrityOk && (verifiedFiles != fileCount || verifiedBytes != dirBytes)) {
+                integrityOk = false;
+                zipErr = "o pacote não contém todos os arquivos do save";
+            }
 
             guardIn.checkZip = true;
             guardIn.zipIntegrityOk = integrityOk;
@@ -135,16 +139,11 @@ namespace Core {
                 return out;
             }
 
-            u32 effectiveCrc = dirCrc;
-            if (!hasDigest) {
-                Storage::ZipUtil::calculateFileCrc32(tempZipStr, effectiveCrc);
-            }
-
             keepTempZip = true;
             out.allowUpload = true;
-            out.effectiveCrc = effectiveCrc;
+            out.effectiveCrc = dirCrc;
             out.sha256Hex = std::move(dirSha);
-            out.uncompressedBytes = (verifiedBytes > 0) ? verifiedBytes : dirBytes;
+            out.uncompressedBytes = dirBytes;
             out.zipSizeBytes = zipSizeBytes;
             return out;
         }
@@ -153,23 +152,18 @@ namespace Core {
     SyncEngine::SyncEngine(Network::DriveClient& client, Storage::SaveManager& saveManager, StateMachine& stateMachine)
         : m_client(client),
           m_saveManager(saveManager),
-          m_stateMachine(stateMachine),
-          m_isRunning(false),
-          m_cancelRequested(false),
-          m_progress(0.0f) {
+          m_stateMachine(stateMachine) {
         Storage::SaveManager::getActiveAccount(m_activeUid);
     }
 
     SyncEngine::~SyncEngine() {
         requestCancel();
-        if (m_workerThread.joinable()) {
-            m_workerThread.join();
-        }
+        if (m_workerThread.joinable()) m_workerThread.join();
     }
 
-    void SyncEngine::requestCancel() {
-        m_cancelRequested.store(true, std::memory_order_relaxed);
-    }
+    // ------------------------------------------------------------------ Ciclo de vida
+
+    void SyncEngine::requestCancel() { m_cancelRequested.store(true, std::memory_order_relaxed); }
 
     std::string SyncEngine::getCurrentGame() {
         std::lock_guard<std::mutex> lock(m_statusMutex);
@@ -186,749 +180,394 @@ namespace Core {
         return m_summary;
     }
 
-    void SyncEngine::poll() {
-        if (!m_isRunning.load(std::memory_order_relaxed) && m_workerThread.joinable()) {
-            m_workerThread.join();
-        }
+    AccountUid SyncEngine::getActiveUid() const {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        return m_activeUid;
     }
 
-    bool SyncEngine::startFullBackup(bool force) {
-        if (m_isRunning.load(std::memory_order_relaxed)) return false;
+    AccountUid SyncEngine::refreshActiveUid() {
+        AccountUid uid = getActiveUid();
+        Storage::SaveManager::getActiveAccount(uid);
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_activeUid = uid;
+        return uid;
+    }
+
+    void SyncEngine::poll() {
+        if (!isRunning() && m_workerThread.joinable()) m_workerThread.join();
+    }
+
+    void SyncEngine::setStatus(std::string game, std::string detail) {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_currentGame = std::move(game);
+        m_statusDetail = std::move(detail);
+    }
+
+    void SyncEngine::setDetail(std::string detail) {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        m_statusDetail = std::move(detail);
+    }
+
+    void SyncEngine::report(Outcome outcome, std::string message, bool always) {
+        std::lock_guard<std::mutex> lock(m_statusMutex);
+        if (outcome == Outcome::FAILED && cancelled() && !always) {
+            // Interrupção pedida pelo usuário não é uma falha
+            m_summary.cancelled = true;
+            return;
+        }
+        ++m_summary.totalProcessed;
+        if (outcome == Outcome::DONE) ++m_summary.successCount;
+        if (outcome == Outcome::SKIPPED) ++m_summary.skippedCount;
+        if ((outcome == Outcome::FAILED && m_summary.failCount++ == 0) ||
+            (outcome == Outcome::KEPT && m_summary.keptCount++ == 0 && m_summary.failCount == 0)) {
+            m_summary.headline = message;
+        }
+        m_summary.logMessages.push_back(std::move(message));
+    }
+
+    bool SyncEngine::begin(std::string game, std::string detail, std::function<void()> job) {
+        if (isRunning()) return false;
         poll();
 
-        m_opForceUpload = force;
         m_cancelRequested.store(false, std::memory_order_relaxed);
         m_progress.store(0.0f, std::memory_order_relaxed);
-        m_isRunning.store(true, std::memory_order_relaxed);
-        m_stateMachine.setActiveOperation(OperationType::FULL_BACKUP);
+        {
+            std::lock_guard<std::mutex> lock(m_statusMutex);
+            m_currentGame = std::move(game);
+            m_statusDetail = std::move(detail);
+            m_summary = OperationSummary{};
+        }
         m_stateMachine.setEngineState(EngineState::PROCESSING);
         m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
 
+        m_isRunning.store(true, std::memory_order_release);
+        m_workerThread = std::thread([this, work = std::move(job)]() {
+            {
+                AutoSleepGuard sleepGuard;
+                Utils::AppPaths::ensure();
+                work();
+            }
+            finish();
+        });
+        return true;
+    }
+
+    void SyncEngine::finish() {
         {
             std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = "Iniciando...";
-            m_statusDetail = "Escanendo partição de saves...";
-            m_summary = OperationSummary{};
+            m_summary.finished = true;
+            m_summary.success = (m_summary.failCount == 0 && !m_summary.cancelled);
+            if (m_summary.headline.empty() && !m_summary.logMessages.empty()) m_summary.headline = m_summary.logMessages.back();
+            m_stateMachine.setEngineState(m_summary.cancelled ? EngineState::CANCELLED
+                                          : m_summary.success ? EngineState::COMPLETED_SUCCESS
+                                                              : EngineState::COMPLETED_ERROR);
         }
+        m_progress.store(1.0f, std::memory_order_relaxed);
+        // Por último: quem vê isRunning() == false já encontra o estado final completo
+        m_isRunning.store(false, std::memory_order_release);
+    }
 
-        m_workerThread = std::thread(&SyncEngine::runWorker, this, OperationType::FULL_BACKUP);
-        return true;
+    bool SyncEngine::startFullBackup() {
+        return begin("Iniciando...", "Procurando saves no console...",
+                     [this]() { backupMany({}, true, false); });
+    }
+
+    bool SyncEngine::startBackup(std::vector<Storage::SaveKey> keys, bool force) {
+        if (keys.empty()) return false;
+        const u64 first = keys.front().titleId;
+        const bool single = keys.size() == 1U;
+        return begin(single ? Utils::TitleResolver::instance().formatTitleForLog(first) : "Iniciando...",
+                     "Consultando o Google Drive...",
+                     [this, list = std::move(keys), force]() { backupMany(list, false, force); });
     }
 
     bool SyncEngine::startFullRestore() {
-        if (m_isRunning.load(std::memory_order_relaxed)) return false;
-        poll();
+        return begin("Iniciando...", "Consultando o Google Drive...", [this]() { restoreAll(); });
+    }
 
-        m_cancelRequested.store(false, std::memory_order_relaxed);
-        m_progress.store(0.0f, std::memory_order_relaxed);
-        m_isRunning.store(true, std::memory_order_relaxed);
-        m_stateMachine.setActiveOperation(OperationType::FULL_RESTORE);
-        m_stateMachine.setEngineState(EngineState::PROCESSING);
-        m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
+    bool SyncEngine::startSingleRestore(const Storage::SaveKey& target, const Network::DriveFileInfo& file, bool historical) {
+        return begin(Utils::TitleResolver::instance().formatTitleForLog(target.titleId),
+                     "Baixando save do Google Drive...",
+                     [this, target, file, historical]() { restoreOne(target, file, !historical, 0.0f, 1.0f); });
+    }
 
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = "Iniciando...";
-            m_statusDetail = "Conectando ao Google Drive...";
-            m_summary = OperationSummary{};
-        }
-
-        m_workerThread = std::thread(&SyncEngine::runWorker, this, OperationType::FULL_RESTORE);
-        return true;
+    bool SyncEngine::startLocalRestore(const Storage::SaveKey& target, const std::string& zipPath) {
+        return begin(Utils::TitleResolver::instance().formatTitleForLog(target.titleId),
+                     "Restaurando backup do cartão SD...",
+                     [this, target, zipPath]() { applyRestore(target, zipPath, nullptr); });
     }
 
     bool SyncEngine::startTestConnection() {
-        if (m_isRunning.load(std::memory_order_relaxed)) return false;
-        poll();
-
-        m_cancelRequested.store(false, std::memory_order_relaxed);
-        m_progress.store(0.0f, std::memory_order_relaxed);
-        m_isRunning.store(true, std::memory_order_relaxed);
-        m_stateMachine.setActiveOperation(OperationType::TEST_CONNECTION);
-        m_stateMachine.setEngineState(EngineState::PROCESSING);
-        m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
-
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = "Google Drive API";
-            m_statusDetail = "Validando autenticação e conectividade...";
-            m_summary = OperationSummary{};
-        }
-
-        m_workerThread = std::thread(&SyncEngine::runWorker, this, OperationType::TEST_CONNECTION);
-        return true;
+        return begin("Google Drive API", "Validando autenticação e conectividade...", [this]() {
+            std::string err;
+            if (m_client.testConnection(&err, &m_cancelRequested)) report(Outcome::DONE, "Conexão com Google Drive API bem-sucedida!");
+            else report(Outcome::FAILED, "Falha na conexão: " + err);
+        });
     }
 
-    bool SyncEngine::startSingleBackup(u64 titleId, const std::string& displayName, bool force) {
-        if (m_isRunning.load(std::memory_order_relaxed)) return false;
-        poll();
+    // ------------------------------------------------------------------ Backup
 
-        m_opForceUpload = force;
-        m_targetTitleId = titleId;
-        m_targetDisplayName = displayName;
-        m_cancelRequested.store(false, std::memory_order_relaxed);
-        m_progress.store(0.0f, std::memory_order_relaxed);
-        m_isRunning.store(true, std::memory_order_relaxed);
-        m_stateMachine.setActiveOperation(OperationType::SINGLE_GAME_BACKUP);
-        m_stateMachine.setEngineState(EngineState::PROCESSING);
-        m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
-
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = displayName.empty() ? "Backup Individual" : displayName;
-            m_statusDetail = "Preparando backup do jogo selecionado...";
-            m_summary = OperationSummary{};
+    void SyncEngine::backupMany(std::vector<Storage::SaveKey> keys, bool all, bool force) {
+        const AccountUid uid = refreshActiveUid();
+        if (all) {
+            for (const auto& save : m_saveManager.listAvailableSaves(uid)) keys.push_back(save.key());
         }
-
-        m_workerThread = std::thread(&SyncEngine::runWorker, this, OperationType::SINGLE_GAME_BACKUP);
-        return true;
-    }
-
-    bool SyncEngine::startSingleRestore(const Network::DriveFileInfo& driveFile, const std::string& displayName) {
-        if (m_isRunning.load(std::memory_order_relaxed)) return false;
-        poll();
-
-        m_targetDriveFile = driveFile;
-        m_targetTitleId = driveFile.titleId;
-        m_targetDisplayName = displayName;
-        m_cancelRequested.store(false, std::memory_order_relaxed);
-        m_progress.store(0.0f, std::memory_order_relaxed);
-        m_isRunning.store(true, std::memory_order_relaxed);
-        m_stateMachine.setActiveOperation(OperationType::SINGLE_GAME_RESTORE);
-        m_stateMachine.setEngineState(EngineState::PROCESSING);
-        m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
-
-        {
+        if (keys.empty()) {
             std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = displayName.empty() ? driveFile.name : displayName;
-            m_statusDetail = "Baixando save selecionado do Google Drive...";
-            m_summary = OperationSummary{};
-        }
-
-        m_workerThread = std::thread(&SyncEngine::runWorker, this, OperationType::SINGLE_GAME_RESTORE);
-        return true;
-    }
-
-    void SyncEngine::runWorker(OperationType op) {
-        if (op == OperationType::FULL_BACKUP) {
-            doBackupAll();
-        } else if (op == OperationType::FULL_RESTORE) {
-            doRestoreAll();
-        } else if (op == OperationType::SINGLE_GAME_BACKUP) {
-            doBackupSingle();
-        } else if (op == OperationType::SINGLE_GAME_RESTORE) {
-            doRestoreSingle();
-        } else if (op == OperationType::TEST_CONNECTION) {
-            doTestConnection();
-        }
-
-        m_isRunning.store(false, std::memory_order_relaxed);
-        bool cancelled = m_cancelRequested.load(std::memory_order_relaxed);
-        if (cancelled) {
-            m_stateMachine.setEngineState(EngineState::CANCELLED);
-        } else {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_stateMachine.setEngineState(m_summary.failCount == 0 ? EngineState::COMPLETED_SUCCESS : EngineState::COMPLETED_ERROR);
-        }
-    }
-
-    void SyncEngine::doBackupAll() {
-        AutoSleepGuard sleepGuard;
-        Storage::SaveManager::getActiveAccount(m_activeUid);
-        std::vector<Storage::GameSaveInfo> localSaves = m_saveManager.listAvailableSaves(m_activeUid);
-
-        if (localSaves.empty()) {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.success = true;
             m_summary.logMessages.push_back("Nenhum save encontrado no console.");
             return;
         }
 
-        MKDIR_S("sdmc:/config");
-        MKDIR_S("sdmc:/config/gdrive-sync");
-        MKDIR_S("sdmc:/config/gdrive-sync/temp");
-
-        std::string uidStr = Storage::SaveManager::formatUid(m_activeUid);
-        std::unordered_map<u64, Network::DriveFileInfo> remoteByTitle;
-        for (auto& rf : m_client.listDriveSaves(nullptr, &m_cancelRequested)) {
-            if (rf.titleId != 0) {
-                remoteByTitle[rf.titleId] = std::move(rf);
-            }
+        std::vector<Network::DriveFileInfo> remote;
+        std::string err;
+        if (!m_client.listDriveSaves(remote, &err, &m_cancelRequested)) {
+            report(Outcome::FAILED, "Não foi possível consultar o Google Drive: " + err);
+            return;
         }
 
-        bool effectiveForce = m_opForceUpload || m_forceUpload || m_client.isForceUploadEnabled();
-        double maxDropRatio = m_client.getMaxSizeDropRatio();
-
-        size_t total = localSaves.size();
-        for (size_t i = 0; i < total; ++i) {
-            if (m_cancelRequested.load(std::memory_order_relaxed)) break;
-
-            const auto& save = localSaves[i];
-            u64 tid = save.titleId;
-            char tidHex[32];
-            std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(tid));
-            std::string titleLabel = Utils::TitleResolver::instance().formatTitleForLog(tid);
-
-            {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_currentGame = titleLabel;
-                m_statusDetail = "Calculando SHA-256 e integridade do save...";
-                m_progress.store(static_cast<float>(i) / static_cast<float>(total), std::memory_order_relaxed);
+        const float span = 1.0f / static_cast<float>(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (cancelled()) {
+                report(Outcome::FAILED, "");
+                return;
             }
-
-            std::string tempZip = "sdmc:/config/gdrive-sync/temp/backup_" + std::string(tidHex) + ".zip";
-            std::remove(tempZip.c_str());
-
-            auto remIt = remoteByTitle.find(tid);
-            bool remoteRootExists = (remIt != remoteByTitle.end());
-            const Network::DriveFileInfo* remotePtr = remoteRootExists ? &remIt->second : nullptr;
-            Storage::ManifestEntry manifestEntry;
-            bool hasManifestEntry = m_manifest.getEntry(uidStr, tid, manifestEntry);
-            PreparedBackupResult prep;
-
-#ifdef __SWITCH__
-            Core::ScopedMountedSave mountGuard(tid, m_activeUid, true);
-            if (!mountGuard.isMounted()) {
-                Utils::Logger::logSync(tid, "Falha ao montar save local.");
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Falha ao montar save: " + titleLabel);
-                continue;
+            const std::string owner = Storage::ownerTag(keys[i]);
+            const Network::DriveFileInfo* match = nullptr;
+            for (const auto& f : remote) {
+                if (f.titleId == keys[i].titleId && f.owner == owner && (!match || f.modifiedTime > match->modifiedTime)) match = &f;
             }
-            prep = prepareBackupArchive(
-                "save:/",
-                tempZip,
-                remoteRootExists,
-                remotePtr,
-                hasManifestEntry,
-                manifestEntry,
-                maxDropRatio,
-                effectiveForce,
-                &m_cancelRequested
-            );
-#else
-            std::string mockDir = "sdmc:/config/gdrive-sync/temp/mock_" + std::string(tidHex);
-            MKDIR_S(mockDir.c_str());
-            if (auto mf = Core::openFile((mockDir + "/data.bin").c_str(), "wb")) {
-                if (std::fwrite("DATA", 1, 4, mf.get()) != 4U) {
-                    Utils::Logger::log("SYNC", "Falha ao gravar arquivo mock local.");
-                }
-            }
-            prep = prepareBackupArchive(
-                mockDir,
-                tempZip,
-                remoteRootExists,
-                remotePtr,
-                hasManifestEntry,
-                manifestEntry,
-                maxDropRatio,
-                effectiveForce,
-                &m_cancelRequested
-            );
-#endif
-
-            if (prep.skip) {
-                Utils::Logger::logSync(tid, prep.statusLog);
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.skippedCount++;
-                m_summary.logMessages.push_back("Inalterado (pulado): " + titleLabel);
-                continue;
-            }
-
-            if (!prep.allowUpload) {
-                Utils::Logger::logSync(tid, prep.statusLog);
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Bloqueado (" + titleLabel + "): " + prep.statusLog);
-                continue;
-            }
-
-            if (prep.sizeDropWarningForced && !prep.statusLog.empty()) {
-                Utils::Logger::logSync(tid, prep.statusLog);
-            }
-
-            std::time_t now = Utils::TimeUtil::getNowUtc();
-
-            {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_statusDetail = "Enviando para o Google Drive...";
-            }
-
-            std::string upErr;
-            std::string uploadedRootId;
-            std::string uploadedSnapId;
-            bool upOk = m_client.uploadSaveLockstep(
-                tid,
-                uidStr,
-                tempZip,
-                prep.effectiveCrc,
-                now,
-                &m_cancelRequested,
-                [this, i, total](float p, size_t, size_t) {
-                    float overall = (static_cast<float>(i) + p) / static_cast<float>(total);
-                    m_progress.store(overall, std::memory_order_relaxed);
-                },
-                &upErr,
-                prep.uncompressedBytes,
-                &uploadedRootId,
-                &uploadedSnapId,
-                prep.sha256Hex
-            );
-
-            std::remove(tempZip.c_str());
-
-            if (upOk) {
-                m_saveManager.setLocalSaveTimestamp(tid, now);
-                Storage::ManifestEntry updated;
-                updated.profileUid = uidStr;
-                updated.titleId = tid;
-                updated.lastSyncedCrc32 = prep.effectiveCrc;
-                updated.hasCrc = true;
-                updated.lastSyncedSha256 = prep.sha256Hex;
-                updated.hasSha256 = !prep.sha256Hex.empty();
-                updated.lastSyncedDriveId = uploadedRootId;
-                updated.lastSyncedModifiedTime = now;
-                updated.lastUncompressedSize = prep.uncompressedBytes;
-                updated.lastZipSize = prep.zipSizeBytes;
-                m_manifest.upsertEntry(updated);
-                runPostUploadSnapshotGc(tid, uidStr, uploadedRootId, uploadedSnapId);
-
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.successCount++;
-                m_summary.logMessages.push_back("Backup concluído: " + titleLabel);
-            } else {
-                Utils::Logger::logSync(tid, "Erro no upload (" + upErr + ")");
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Erro no upload: " + titleLabel + " (" + upErr + ")");
-            }
+            const float from = static_cast<float>(i) * span;
+            m_progress.store(from, std::memory_order_relaxed);
+            backupOne(keys[i], match, force || m_client.isForceUploadEnabled(), from, span);
         }
-
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        m_summary.finished = true;
-        m_summary.totalProcessed = static_cast<int>(total);
-        m_summary.success = (m_summary.failCount == 0);
-        m_progress.store(1.0f, std::memory_order_relaxed);
     }
 
-    void SyncEngine::doRestoreAll() {
-        AutoSleepGuard sleepGuard;
-        std::string listErr;
-        std::vector<Network::DriveFileInfo> driveSaves = m_client.listDriveSaves(&listErr, &m_cancelRequested);
+    void SyncEngine::backupOne(const Storage::SaveKey& key, const Network::DriveFileInfo* remote, bool force, float from, float span) {
+        const std::string label = Utils::TitleResolver::instance().formatTitleForLog(key.titleId);
+        const std::string owner = Storage::ownerTag(key);
+        setStatus(label, "Calculando SHA-256 e integridade do save...");
 
-        if (driveSaves.empty()) {
+        Storage::SyncManifest& manifest = m_saveManager.manifest();
+        Storage::ManifestEntry entry;
+        const bool hasEntry = manifest.getEntry(owner, key.titleId, entry);
+        // Histórico pendente de um envio anterior: não pode ser pulado como "sem alterações"
+        const bool historyPending = hasEntry && entry.historyPending;
+
+        const std::string tempZip = Utils::AppPaths::temp() + "/backup.zip";
+        std::remove(tempZip.c_str());
+        auto tempGuard = Core::makeScopeGuard([&tempZip]() { std::remove(tempZip.c_str()); });
+        PreparedBackupResult prep;
+        {
+            // Montado só durante a leitura: o upload não segura o save
+            Storage::ScopedSave mount(key, Storage::SaveAccess::READ_ONLY);
+            if (!mount.isMounted()) {
+                Utils::Logger::logSync(key.titleId, "Falha ao montar save local.");
+                report(Outcome::FAILED, "Falha ao abrir o save (feche o jogo se estiver aberto): " + label);
+                return;
+            }
+            prep = prepareBackupArchive(mount.root(), tempZip, remote != nullptr, remote, hasEntry, entry,
+                                        m_client.getMaxSizeDropRatio(), force, historyPending, &m_cancelRequested);
+        }
+        if (!prep.statusLog.empty()) Utils::Logger::logSync(key.titleId, prep.statusLog);
+
+        if (prep.skip) {
+            if (remote && remote->hasAppCrc32 && (!hasEntry || entry.lastSyncedSha256 != remote->appSha256)) markSynced(key, *remote);
+            report(Outcome::SKIPPED, "Inalterado (pulado): " + label);
+            return;
+        }
+        if (!prep.allowUpload) {
+            if (prep.blockedBySizeDrop) {
+                std::lock_guard<std::mutex> lock(m_statusMutex);
+                m_summary.sizeDropBlocked.push_back(key);
+            }
+            report(Outcome::FAILED, "Bloqueado (" + label + "): " + prep.statusLog);
+            return;
+        }
+
+        setDetail("Enviando para o Google Drive...");
+        Network::SaveUpload up;
+        up.titleId = key.titleId;
+        up.owner = owner;
+        up.zipPath = tempZip;
+        up.crc32 = prep.effectiveCrc;
+        up.sha256Hex = prep.sha256Hex;
+        up.uncompressedSize = prep.uncompressedBytes;
+        up.timestampUtc = Utils::TimeUtil::getNowUtc();
+        const Network::SaveUploadResult sent = m_client.uploadSave(up, &m_cancelRequested, [this, from, span](float p, size_t, size_t) {
+            m_progress.store(from + (0.2f + 0.8f * p) * span, std::memory_order_relaxed);
+        });
+
+        // Sem o arquivo principal na nuvem nada mudou: a referência de sincronização continua a mesma
+        if (!sent.rootUploaded) {
+            Utils::Logger::logSync(key.titleId, "Erro no upload (" + sent.errorMessage + ")");
+            report(Outcome::FAILED, "Erro no upload: " + label + " (" + sent.errorMessage + ")");
+            return;
+        }
+        Storage::ManifestEntry updated;
+        updated.profileUid = owner;
+        updated.titleId = key.titleId;
+        updated.lastSyncedCrc32 = prep.effectiveCrc;
+        updated.hasCrc = true;
+        updated.lastSyncedSha256 = prep.sha256Hex;
+        updated.hasSha256 = !prep.sha256Hex.empty();
+        updated.lastSyncedDriveId = sent.rootFileId;
+        updated.lastSyncedModifiedTime = up.timestampUtc;
+        updated.lastUncompressedSize = prep.uncompressedBytes;
+        updated.lastZipSize = prep.zipSizeBytes;
+        updated.historyPending = !sent.historyUploaded;
+        manifest.upsertEntry(updated);
+
+        if (!sent.historyUploaded) {
+            Utils::Logger::logSync(key.titleId, "Save enviado, mas a cópia no histórico falhou (" + sent.errorMessage + ")");
+            report(Outcome::FAILED, "Save enviado, mas sem cópia no histórico: " + label + " (" + sent.errorMessage + ")");
+            return;
+        }
+        collectOldSnapshots(key.titleId, owner, sent.rootFileId, sent.snapshotFileId);
+        report(Outcome::DONE, "Backup concluído: " + label);
+    }
+
+    // ------------------------------------------------------------------ Restauração
+
+    void SyncEngine::markSynced(const Storage::SaveKey& key, const Network::DriveFileInfo& file) {
+        if (!file.hasAppCrc32 && !file.hasAppSha256) return;
+        Storage::ManifestEntry e;
+        e.profileUid = Storage::ownerTag(key);
+        e.titleId = key.titleId;
+        e.lastSyncedCrc32 = file.appCrc32;
+        e.hasCrc = file.hasAppCrc32;
+        e.lastSyncedSha256 = file.appSha256;
+        e.hasSha256 = file.hasAppSha256;
+        e.lastSyncedDriveId = file.id;
+        e.lastSyncedModifiedTime = file.modifiedTime;
+        e.lastUncompressedSize = file.appUncompressedSize;
+        m_saveManager.manifest().upsertEntry(e);
+    }
+
+    void SyncEngine::restoreAll() {
+        if (!Utils::TimeUtil::isTimestampSane(Utils::TimeUtil::getNowUtc())) {
+            report(Outcome::FAILED, "Relógio do console descalibrado (antes de 2025). Ajuste a data antes de restaurar todos.");
+            return;
+        }
+        const AccountUid uid = refreshActiveUid();
+        std::vector<Network::DriveFileInfo> files;
+        std::string err;
+        if (!m_client.listDriveSaves(files, &err, &m_cancelRequested)) {
+            report(Outcome::FAILED, "Não foi possível consultar o Google Drive: " + err);
+            return;
+        }
+        const std::vector<RestoreTarget> targets = selectRestoreTargets(files, uid);
+        if (targets.empty()) {
             std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.success = true;
             m_summary.logMessages.push_back("Nenhum save encontrado na pasta do Drive.");
             return;
         }
 
-        MKDIR_S("sdmc:/config/gdrive-sync/temp");
-        size_t total = driveSaves.size();
+        const float span = 1.0f / static_cast<float>(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (cancelled()) {
+                report(Outcome::FAILED, "");
+                return;
+            }
+            const RestoreTarget& t = targets[i];
+            const std::string label = Utils::TitleResolver::instance().formatTitleForLog(t.key.titleId);
+            const float from = static_cast<float>(i) * span;
+            m_progress.store(from, std::memory_order_relaxed);
+            setStatus(label, "Comparando com o save do console...");
 
-        for (size_t i = 0; i < total; ++i) {
-            if (m_cancelRequested.load(std::memory_order_relaxed)) break;
-
-            const auto& file = driveSaves[i];
-            u64 tid = file.titleId;
-            std::time_t driveTs = file.modifiedTime;
-            std::time_t localTs = m_saveManager.getLocalSaveTimestamp(tid, m_activeUid);
-
-            // Trava de Sanidade RTC: se relógio do Switch for menor que 2025, bloqueia restauração automática
-            if (!Utils::TimeUtil::isTimestampSane(localTs) && localTs > 0) {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Trava RTC acionada: relógio local descalibrado (< 2025).");
+            if (t.source == RestoreSource::OTHER_PROFILE) {
+                report(Outcome::KEPT, "De outro perfil (restaure individualmente): " + label);
                 continue;
             }
 
-            if (driveTs <= localTs && localTs > 0) {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.successCount++;
-                m_summary.logMessages.push_back("Já sincronizado: " + file.name);
-                continue;
-            }
+            const Storage::LocalSaveStats local = m_saveManager.getLocalSaveStats(t.key, &m_cancelRequested);
+            Storage::ManifestEntry entry;
+            const bool hasEntry = m_saveManager.manifest().getEntry(Storage::ownerTag(t.key), t.key.titleId, entry);
 
-            {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_currentGame = file.name;
-                m_statusDetail = "Baixando snapshot da nuvem...";
-                m_progress.store(static_cast<float>(i) / static_cast<float>(total), std::memory_order_relaxed);
-            }
+            BulkRestoreInput in;
+            in.localExists = local.exists;
+            in.localEmpty = local.empty;
+            in.hasLocalCrc = local.hasCrc;
+            in.localCrc = local.crc32;
+            in.hasRemoteCrc = t.file.hasAppCrc32;
+            in.remoteCrc = t.file.appCrc32;
+            // Um arquivo antigo não diz de qual perfil é: nunca substitui um save existente em lote
+            in.hasLastSyncedCrc = hasEntry && entry.hasCrc && t.source == RestoreSource::OWN;
+            in.lastSyncedCrc = entry.lastSyncedCrc32;
 
-            std::string tempZip = "sdmc:/config/gdrive-sync/temp/dl_" + file.id + ".zip";
-            std::remove(tempZip.c_str());
-
-            std::string dlErr;
-            bool dlOk = m_client.downloadFile(file.id, tempZip, &m_cancelRequested, nullptr, &dlErr);
-
-            if (!dlOk) {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Falha no download: " + file.name + " (" + dlErr + ")");
-                continue;
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(m_statusMutex);
-                m_statusDetail = "Restaurando com transação atômica...";
-            }
-
-            auto res = Storage::SaveManager::restoreSaveFromZip(tid, m_activeUid, tempZip, &m_cancelRequested);
-            std::remove(tempZip.c_str());
-
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            if (res.success) {
-                m_saveManager.setLocalSaveTimestamp(tid, driveTs);
-                if (file.hasAppCrc32 || file.hasAppSha256) {
-                    Storage::ManifestEntry updated;
-                    updated.profileUid = Storage::SaveManager::formatUid(m_activeUid);
-                    updated.titleId = tid;
-                    updated.lastSyncedCrc32 = file.appCrc32;
-                    updated.hasCrc = file.hasAppCrc32;
-                    updated.lastSyncedSha256 = file.appSha256;
-                    updated.hasSha256 = file.hasAppSha256;
-                    updated.lastSyncedDriveId = file.id;
-                    updated.lastSyncedModifiedTime = driveTs;
-                    updated.lastUncompressedSize = file.appUncompressedSize;
-                    m_manifest.upsertEntry(updated);
-                }
-                m_summary.successCount++;
-                m_summary.logMessages.push_back("Restaurado com sucesso: " + file.name);
-            } else {
-                m_summary.failCount++;
-                m_summary.logMessages.push_back("Erro na restauração: " + file.name + " (" + res.errorMessage + ")");
+            switch (decideBulkRestore(in)) {
+                case BulkRestoreDecision::RESTORE:
+                    restoreOne(t.key, t.file, true, from, span);
+                    break;
+                case BulkRestoreDecision::IN_SYNC:
+                    if (!hasEntry || entry.lastSyncedCrc32 != t.file.appCrc32) markSynced(t.key, t.file);
+                    report(Outcome::SKIPPED, "Já sincronizado: " + label);
+                    break;
+                case BulkRestoreDecision::KEEP_LOCAL:
+                    Utils::Logger::logRestore(t.key.titleId, "Restaurar Todos: save local preservado (tem alterações que não estão na nuvem).");
+                    report(Outcome::KEPT, "Save local preservado (restaure individualmente se quiser): " + label);
+                    break;
+                case BulkRestoreDecision::UNREADABLE:
+                    report(Outcome::FAILED, "Não foi possível ler o save local, nada foi alterado: " + label);
+                    break;
             }
         }
-
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        m_summary.finished = true;
-        m_summary.totalProcessed = static_cast<int>(total);
-        m_summary.success = (m_summary.failCount == 0);
-        m_progress.store(1.0f, std::memory_order_relaxed);
     }
 
-    void SyncEngine::doBackupSingle() {
-        AutoSleepGuard sleepGuard;
-        Storage::SaveManager::getActiveAccount(m_activeUid);
-        u64 tid = m_targetTitleId;
-        char tidHex[32];
-        std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(tid));
+    void SyncEngine::restoreOne(const Storage::SaveKey& key, const Network::DriveFileInfo& file, bool updateBase, float from, float span) {
+        const std::string label = Utils::TitleResolver::instance().formatTitleForLog(key.titleId);
+        setStatus(label, "Baixando save do Google Drive...");
 
-        MKDIR_S("sdmc:/config");
-        MKDIR_S("sdmc:/config/gdrive-sync");
-        MKDIR_S("sdmc:/config/gdrive-sync/temp");
-
-        std::string tempZip = "sdmc:/config/gdrive-sync/temp/backup_" + std::string(tidHex) + ".zip";
+        const std::string tempZip = Utils::AppPaths::temp() + "/restore.zip";
         std::remove(tempZip.c_str());
+        auto tempGuard = Core::makeScopeGuard([&tempZip]() { std::remove(tempZip.c_str()); });
 
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_statusDetail = "Calculando SHA-256 e integridade do save...";
-            m_progress.store(0.2f, std::memory_order_relaxed);
-        }
-
-        std::string uidStr = Storage::SaveManager::formatUid(m_activeUid);
-        bool remoteRootExists = false;
-        Network::DriveFileInfo matchedRemote;
-        for (const auto& rf : m_client.listDriveSaves(nullptr, &m_cancelRequested)) {
-            if (rf.titleId == tid) {
-                remoteRootExists = true;
-                matchedRemote = rf;
-                break;
-            }
-        }
-        Storage::ManifestEntry manifestEntry;
-        bool hasManifestEntry = m_manifest.getEntry(uidStr, tid, manifestEntry);
-        bool effectiveForce = m_opForceUpload || m_forceUpload || m_client.isForceUploadEnabled();
-        double maxDropRatio = m_client.getMaxSizeDropRatio();
-        PreparedBackupResult prep;
-
-#ifdef __SWITCH__
-        Core::ScopedMountedSave mountGuard(tid, m_activeUid, true);
-        if (!mountGuard.isMounted()) {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.totalProcessed = 1;
-            m_summary.failCount = 1;
-            m_summary.success = false;
-            m_summary.logMessages.push_back("Falha ao montar save local: " + std::string(tidHex));
-            return;
-        }
-        prep = prepareBackupArchive(
-            "save:/",
-            tempZip,
-            remoteRootExists,
-            remoteRootExists ? &matchedRemote : nullptr,
-            hasManifestEntry,
-            manifestEntry,
-            maxDropRatio,
-            effectiveForce,
-            &m_cancelRequested
-        );
-#else
-        std::string mockDir = "sdmc:/config/gdrive-sync/temp/mock_" + std::string(tidHex);
-        MKDIR_S(mockDir.c_str());
-        if (auto mf = Core::openFile((mockDir + "/data.bin").c_str(), "wb")) {
-            if (std::fwrite("DATA", 1, 4, mf.get()) != 4U) {
-                Utils::Logger::log("SYNC", "Falha ao gravar arquivo mock local.");
-            }
-        }
-        prep = prepareBackupArchive(
-            mockDir,
-            tempZip,
-            remoteRootExists,
-            remoteRootExists ? &matchedRemote : nullptr,
-            hasManifestEntry,
-            manifestEntry,
-            maxDropRatio,
-            effectiveForce,
-            &m_cancelRequested
-        );
-#endif
-
-        if (prep.skip) {
-            Utils::Logger::logSync(tid, prep.statusLog);
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.totalProcessed = 1;
-            m_summary.skippedCount = 1;
-            m_summary.success = true;
-            std::string titleLabel = Utils::TitleResolver::instance().formatTitleForLog(tid);
-            m_summary.logMessages.push_back("Inalterado (pulado): " + titleLabel);
-            m_progress.store(1.0f, std::memory_order_relaxed);
-            return;
-        }
-
-        if (!prep.allowUpload) {
-            Utils::Logger::logSync(tid, prep.statusLog);
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.totalProcessed = 1;
-            m_summary.failCount = 1;
-            m_summary.success = false;
-            m_summary.logMessages.push_back(prep.statusLog);
-            m_progress.store(1.0f, std::memory_order_relaxed);
-            return;
-        }
-
-        if (prep.sizeDropWarningForced && !prep.statusLog.empty()) {
-            Utils::Logger::logSync(tid, prep.statusLog);
-        }
-
-        std::time_t now = Utils::TimeUtil::getNowUtc();
-
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_statusDetail = "Enviando para o Google Drive...";
-            m_progress.store(0.5f, std::memory_order_relaxed);
-        }
-
-        std::string upErr;
-        std::string uploadedRootId;
-        std::string uploadedSnapId;
-        bool upOk = m_client.uploadSaveLockstep(
-            tid,
-            uidStr,
-            tempZip,
-            prep.effectiveCrc,
-            now,
-            &m_cancelRequested,
-            [this](float p, size_t, size_t) {
-                m_progress.store(0.5f + p * 0.5f, std::memory_order_relaxed);
-            },
-            &upErr,
-            prep.uncompressedBytes,
-            &uploadedRootId,
-            &uploadedSnapId,
-            prep.sha256Hex
-        );
-        std::remove(tempZip.c_str());
-
-        if (upOk) {
-            m_saveManager.setLocalSaveTimestamp(tid, now);
-            Storage::ManifestEntry updated;
-            updated.profileUid = uidStr;
-            updated.titleId = tid;
-            updated.lastSyncedCrc32 = prep.effectiveCrc;
-            updated.hasCrc = true;
-            updated.lastSyncedSha256 = prep.sha256Hex;
-            updated.hasSha256 = !prep.sha256Hex.empty();
-            updated.lastSyncedDriveId = uploadedRootId;
-            updated.lastSyncedModifiedTime = now;
-            updated.lastUncompressedSize = prep.uncompressedBytes;
-            updated.lastZipSize = prep.zipSizeBytes;
-            m_manifest.upsertEntry(updated);
-            runPostUploadSnapshotGc(tid, uidStr, uploadedRootId, uploadedSnapId);
-        }
-
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        m_summary.finished = true;
-        m_summary.totalProcessed = 1;
-        if (upOk) {
-            m_summary.successCount = 1;
-            m_summary.success = true;
-            std::string titleLabel = Utils::TitleResolver::instance().formatTitleForLog(tid);
-            Utils::Logger::logSync(tid, "Backup individual concluído.");
-            m_summary.logMessages.push_back("Backup concluído: " + titleLabel);
-        } else {
-            Utils::Logger::logSync(tid, "Erro no upload individual: " + upErr);
-            m_summary.failCount = 1;
-            m_summary.success = false;
-            m_summary.logMessages.push_back("Erro no upload (" + Utils::TitleResolver::instance().formatTitleForLog(tid) + "): " + upErr);
-        }
-        m_progress.store(1.0f, std::memory_order_relaxed);
-    }
-
-    void SyncEngine::doRestoreSingle() {
-        AutoSleepGuard sleepGuard;
-        Storage::SaveManager::getActiveAccount(m_activeUid);
-        const auto& file = m_targetDriveFile;
-        u64 tid = file.titleId;
-
-        MKDIR_S("sdmc:/config");
-        MKDIR_S("sdmc:/config/gdrive-sync");
-        MKDIR_S("sdmc:/config/gdrive-sync/temp");
-
-        std::string tempZip = "sdmc:/config/gdrive-sync/temp/dl_" + file.id + ".zip";
-        std::remove(tempZip.c_str());
-
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_statusDetail = "Baixando save do Google Drive...";
-            m_progress.store(0.1f, std::memory_order_relaxed);
-        }
-
-        std::string dlErr;
-        bool dlOk = m_client.downloadFile(
-            file.id,
-            tempZip,
-            &m_cancelRequested,
-            [this](float p, size_t, size_t) {
-                m_progress.store(0.1f + p * 0.6f, std::memory_order_relaxed);
-            },
-            &dlErr
-        );
-
-        if (!dlOk) {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.totalProcessed = 1;
-            m_summary.failCount = 1;
-            m_summary.success = false;
-            m_summary.logMessages.push_back("Falha no download: " + dlErr);
-            m_progress.store(1.0f, std::memory_order_relaxed);
-            return;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_statusDetail = "Criando backup preventivo e restaurando save:/...";
-            m_progress.store(0.8f, std::memory_order_relaxed);
-        }
-
-        auto res = Storage::SaveManager::restoreSaveFromZip(tid, m_activeUid, tempZip, &m_cancelRequested);
-        std::remove(tempZip.c_str());
-
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        m_summary.finished = true;
-        m_summary.totalProcessed = 1;
-        if (res.success) {
-            m_saveManager.setLocalSaveTimestamp(tid, file.modifiedTime);
-            if (file.hasAppCrc32 || file.hasAppSha256) {
-                Storage::ManifestEntry updated;
-                updated.profileUid = Storage::SaveManager::formatUid(m_activeUid);
-                updated.titleId = tid;
-                updated.lastSyncedCrc32 = file.appCrc32;
-                updated.hasCrc = file.hasAppCrc32;
-                updated.lastSyncedSha256 = file.appSha256;
-                updated.hasSha256 = file.hasAppSha256;
-                updated.lastSyncedDriveId = file.id;
-                updated.lastSyncedModifiedTime = file.modifiedTime;
-                updated.lastUncompressedSize = file.appUncompressedSize;
-                m_manifest.upsertEntry(updated);
-            }
-            m_summary.successCount = 1;
-            m_summary.success = true;
-            m_summary.logMessages.push_back("Restaurado: " + (m_targetDisplayName.empty() ? file.name : m_targetDisplayName));
-        } else {
-            m_summary.failCount = 1;
-            m_summary.success = false;
-            m_summary.logMessages.push_back("Erro: " + res.errorMessage);
-        }
-        m_progress.store(1.0f, std::memory_order_relaxed);
-    }
-
-    void SyncEngine::doTestConnection() {
         std::string err;
-        bool ok = m_client.testConnection(&err);
-
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        m_summary.finished = true;
-        m_summary.totalProcessed = 1;
-        if (ok) {
-            m_summary.success = true;
-            m_summary.successCount = 1;
-            m_summary.logMessages.push_back("Conexão com Google Drive API bem-sucedida!");
-        } else {
-            m_summary.success = false;
-            m_summary.failCount = 1;
-            m_summary.logMessages.push_back("Falha na conexão: " + err);
+        if (!m_client.downloadFile(file.id, tempZip, &m_cancelRequested, [this, from, span, expected = file.size](float p, size_t current, size_t total) {
+                if (total == 0U && expected > 0U) p = std::min(1.0f, static_cast<float>(current) / static_cast<float>(expected));
+                m_progress.store(from + 0.7f * p * span, std::memory_order_relaxed);
+            }, &err)) {
+            report(Outcome::FAILED, "Falha no download: " + label + " (" + err + ")");
+            return;
         }
-        m_progress.store(1.0f, std::memory_order_relaxed);
+        m_progress.store(from + 0.7f * span, std::memory_order_relaxed);
+        applyRestore(key, tempZip, updateBase ? &file : nullptr);
     }
 
-    void SyncEngine::runPostUploadSnapshotGc(
-        u64 titleId,
-        std::string_view uidStr,
-        std::string_view rootFileId,
-        std::string_view newSnapId,
-        bool uploadSucceeded
-    ) {
-        if (!uploadSucceeded) {
-            Utils::Logger::logSync(titleId, "Retenção abortada: upload atual falhou; backups anteriores preservados.");
+    void SyncEngine::applyRestore(const Storage::SaveKey& key, const std::string& zipPath, const Network::DriveFileInfo* newBase) {
+        const std::string label = Utils::TitleResolver::instance().formatTitleForLog(key.titleId);
+        setDetail("Criando backup preventivo e restaurando...");
+        const Storage::TransactionalRestoreResult res = Storage::SaveManager::restoreSaveFromZip(key, zipPath, &m_cancelRequested);
+        if (!res.success) {
+            // Save alterado precisa aparecer mesmo que o usuário tenha cancelado
+            report(Outcome::FAILED, "Erro na restauração: " + label + " (" + res.errorMessage + ")", res.saveDamaged);
             return;
         }
+        if (newBase) markSynced(key, *newBase);
+        report(Outcome::DONE, "Restaurado: " + label);
+    }
 
-        int maxRecent = m_client.getMaxSnapshots();
-        int maxWeekly = m_client.getMaxWeeklySnapshots();
-        if (maxRecent <= 0 && maxWeekly <= 0) {
+    // ------------------------------------------------------------------ Retenção
+
+    void SyncEngine::collectOldSnapshots(u64 titleId, const std::string& owner, const std::string& rootFileId, const std::string& newSnapId) {
+        RetentionPolicy policy;
+        policy.keepRecentCount = m_client.getMaxSnapshots();
+        policy.keepWeeklyCount = m_client.getMaxWeeklySnapshots();
+        policy.dryRun = m_client.isDryRunEnabled();
+        if (policy.keepRecentCount <= 0) return; // 0 = guardar tudo
+
+        std::vector<Network::DriveSnapshotVersion> versions;
+        std::string err;
+        if (!m_client.listGameVersions(titleId, owner, versions, &err, &m_cancelRequested)) {
+            Utils::Logger::logSync(titleId, "Limpeza do histórico adiada: " + err);
             return;
         }
-
-        Core::RetentionPolicy policy;
-        policy.keepRecentCount = maxRecent;
-        policy.keepWeeklyCount = maxWeekly;
-        policy.dryRun = (m_dryRun || m_client.isDryRunEnabled());
-        policy.uploadSucceeded = true;
-        policy.useTrashInsteadOfDelete = true;
-
-        auto versions = m_client.listGameVersions(titleId, uidStr, nullptr, &m_cancelRequested);
-        auto plan = Core::planSnapshotRetention(versions, policy, rootFileId, newSnapId);
-        std::string prefix = policy.dryRun ? "[DRY-RUN] " : "";
-
-        for (const auto& k : plan.kept) {
-            Utils::Logger::logSync(
-                titleId,
-                prefix + "KEEP " + k.fileName + " [regra=" + k.rule + ", semana=" + k.isoWeek + "]"
-            );
-        }
-
+        const RetentionPlan plan = planSnapshotRetention(versions, policy, rootFileId, newSnapId);
         for (const auto& item : plan.toRemove) {
-            if (m_cancelRequested.load(std::memory_order_relaxed)) break;
-            Utils::Logger::logSync(
-                titleId,
-                prefix + "REMOVE " + item.fileName + " [regra=" + item.rule + ", semana=" + item.isoWeek + "]"
-            );
-            if (!policy.dryRun) {
-                if (!m_client.trashFile(item.fileId, &m_cancelRequested)) {
-                    Utils::Logger::logSync(
-                        titleId,
-                        "Aviso não-fatal: falha ao mover snapshot excedente para lixeira (" + item.fileId + ")."
-                    );
-                }
+            if (cancelled()) return;
+            Utils::Logger::logSync(titleId, std::string(policy.dryRun ? "[DRY-RUN] " : "") + "REMOVE " + item.fileName +
+                                                " [regra=" + item.rule + ", semana=" + item.isoWeek + "]");
+            if (!policy.dryRun && !m_client.trashFile(item.fileId, &m_cancelRequested)) {
+                Utils::Logger::logSync(titleId, "Aviso: não foi possível mover a versão antiga para a lixeira (" + item.fileId + ").");
             }
         }
     }

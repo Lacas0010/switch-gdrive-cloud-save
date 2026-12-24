@@ -4,6 +4,34 @@ Todas as alterações notáveis deste projeto são documentadas neste arquivo.
 
 O formato baseia-se em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/) e este projeto adere ao [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [0.5.0] - 2026-12-24
+
+### Atenção ao atualizar
+- **Esta versão passou nos testes automáticos, mas ainda não foi testada em um console.** Antes de usar, faça uma cópia dos seus saves com o JKSV e comece por um jogo de teste.
+- O backup principal passa a ser `save_<TitleID>_<Perfil>.zip`. Os arquivos antigos continuam no Drive e podem ser restaurados; o primeiro backup envia cada save uma vez com o nome novo.
+
+### Added
+- Versões do jogo: restaurar backups antigos do Drive e as cópias feitas no cartão SD antes de cada restauração (estas funcionam sem internet).
+- Saves do console (ex.: Animal Crossing).
+- Confirmação na tela para enviar um save bloqueado por queda de tamanho.
+- Arquivo `LICENSE` (GPL-3.0).
+
+### Fixed
+- Falha ao abrir um save não cria mais uma partição nova nem é tratada como "save inexistente".
+- "Restaurar Todos" não substitui saves em conflito ou mais novos no console, e toda restauração pede confirmação.
+- O `.zip` é conferido por completo antes da restauração; se ela falhar ou for cancelada, o save original é mantido ou recuperado.
+- Arquivo ilegível faz o backup falhar, em vez de gerar um `.zip` incompleto.
+- Respostas de erro do Drive não são mais contadas como envio concluído, e falhas de consulta não criam arquivos ou pastas duplicados.
+- Saves de perfis diferentes não dividem mais o mesmo arquivo no Drive.
+- `max_snapshots: 0` guarda todo o histórico, como documentado. Antes, versões antigas iam para a lixeira do Drive.
+- `config.json` não perde credenciais nem campos quando a leitura ou a gravação falha.
+- O login no Google não trava mais a tela, e o download mostra o progresso.
+
+### Changed
+- Menos memória: no máximo 32 ícones de jogos carregados por vez.
+- A tela não espera mais 16 ms além do vsync a cada quadro.
+- `sync.log` e `restore.log` têm tamanho máximo, e ficam as 5 cópias preventivas mais recentes de cada save.
+
 ## [0.4.2] - 2026-12-11
 ### Security
 - **TLS Estritamente Fail-Closed (`Network::applyTlsPolicy` / `Network::applyReusableCurlDefaults`):** Removido completamente qualquer fallback que definia `CURLOPT_SSL_VERIFYPEER = 0L` ou `CURLOPT_SSL_VERIFYHOST = 0L` em `curl_session.cpp`, `updater.cpp` e clientes de rede; verificação de certificado e hostname (`1L` / `2L`) agora é incondicional.

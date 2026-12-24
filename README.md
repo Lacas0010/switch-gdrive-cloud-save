@@ -3,7 +3,7 @@
 Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switch no Google Drive.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.4.2-34A853?style=flat-square" alt="Versão v0.4.2" />
+  <img src="https://img.shields.io/badge/Vers%C3%A3o-v0.5.0-34A853?style=flat-square" alt="Versão v0.5.0" />
   <img src="https://img.shields.io/badge/Plataforma-Nintendo%20Switch-E60012?style=flat-square" alt="Nintendo Switch" />
   <img src="https://img.shields.io/badge/CFW-Atmosph%C3%A8re%201.7%2B-00D2FF?style=flat-square" alt="Atmosphere" />
   <img src="https://img.shields.io/badge/Licen%C3%A7a-GPL--3.0-blue?style=flat-square" alt="Licença GPL-3.0" />
@@ -17,17 +17,18 @@ Cliente Homebrew para backup e restauração de dados de saves do Nintendo Switc
 
 ## Funcionalidades
 
-- **Deduplicação por SHA-256 & Trava Anti-Save Corrompido:** Hash `SHA-256` determinístico do conteúdo real dos arquivos de save (independente de timestamps do `.zip`) salvo em `appProperties.sha256` e `manifest.json` para pular saves inalterados, aliado à validação PKZIP pré-upload (`ZipUtil::verifyZipIntegrity`) e bloqueio automático contra quedas bruscas de tamanho (`> 30%`, configurável via `max_size_drop_percent` e sobreponível com `--force`).
-- **Backup Completo e Seletivo (Sync Inteligente Lockstep):** Compactação Deflate em streaming e sincronização em estrutura Lockstep (arquivo raiz mutável `save_<TitleID>.zip` e snapshots históricos imutáveis), cálculo simultâneo de SHA-256 + CRC32 (`ZipUtil::calculateDirectoryDigest`), detecção de **Conflito divergente** com confirmação explícita e contagem de `Inalterados (pulados)`.
-- **Rotação Inteligente de Histórico (`Retention Policy`):** Mantém automaticamente por `Title ID` os **5 snapshots mais recentes** (`max_snapshots`) + **1 snapshot semanal ISO-8601 distinto por até 8 semanas** (`max_weekly_snapshots`), enviando excedentes com segurança para a lixeira (`PATCH {"trashed": true}`), com paginação completa (`nextPageToken`), proteção contra apagar o último backup ou após falhas de upload e simulação `--dry-run`.
-- **Resolução de Nomes de Jogos nos Logs (`TitleResolver`):** Traduz cada `Title ID` para `Nome do Jogo [TITLE_ID]` em `sync.log` e `restore.log`, com prioridade máxima para overrides em `custom_titles.json`, cache local enxuto em `titledb_cache.json`, atualização remota opcional em streaming e fallback silencioso offline para `Título Desconhecido [TITLE_ID]`.
-- **Restauração Transacional, SpaceGuard, Anti-Zip Slip e Rollback:** Inspeção prévia PKZIP de tamanho descomprimido, checagem preventiva de espaço livre no SD/NAND (`SpaceGuard`) e sanitização estrita de caminhos de entrada contra *Zip Slip* antes da extração. Cria backup preventivo local antes de sobrescrever `save:/` e executa rollback automático em caso de erro.
+- **Só envia o que mudou:** o hash `SHA-256` do conteúdo do save decide se há algo novo. O `.zip` é conferido antes do envio, e um save que encolheu demais (`> 30%`, configurável em `max_size_drop_percent`) fica bloqueado até você confirmar na tela que quer enviar assim mesmo.
+- **Backup completo ou por jogo, separado por perfil:** cada perfil do console tem seu próprio arquivo principal `save_<TitleID>_<Perfil>.zip` e seu próprio histórico. Saves do console (ex.: Animal Crossing), que valem para todos os perfis, também entram, com `DEVICE` no lugar do perfil. Quando console e nuvem mudaram desde o último sync, o app avisa o **conflito** e não escolhe por você.
+- **Histórico com limite:** por jogo e perfil, ficam os **5 backups mais recentes** (`max_snapshots`) + **1 por semana, por até 8 semanas** (`max_weekly_snapshots`). Os excedentes vão para a lixeira do Drive, nunca são apagados em definitivo, e nada é removido quando o envio falha.
+- **Nomes de jogos nos logs:** `sync.log` e `restore.log` mostram `Nome do Jogo [TITLE_ID]`, usando `custom_titles.json` (prioridade) e `titledb_cache.json`. Cada log ocupa no máximo cerca de 512 KB no cartão.
+- **Restauração que protege o save atual:** o `.zip` inteiro é conferido antes de abrir o save, o espaço é verificado e uma cópia do save atual vai para o cartão SD antes de qualquer alteração. Se algo falhar ou for cancelado, o save original é mantido ou recuperado. Ficam as 5 cópias mais recentes por jogo e perfil.
+- **Versões antigas na tela:** histórico do Drive e cópias do cartão SD aparecem em uma lista só, da mais nova para a mais antiga. As do cartão funcionam sem internet.
 - **Blindagem de Hardware & Trava RTC:** Bloqueio RAII contra auto-sleep do console (`AutoSleepGuard`) durante transferências e atualizações, aliado à trava temporal `MIN_SANE_RTC_TIMESTAMP` (< 2025) contra sobrescritas com relógio descalibrado.
-- **Leveza & Rede Otimizada (`CURLSH` + TLS Fail-Closed + Streaming):** Upload multipart `< 5 MB` em streaming direto de `FILE*` (sem pico de RAM), protocolo `uploadType=resumable` em blocos de 2 MB para saves `>= 5 MB` com recuperação `308`/`503`, validação TLS estritamente *fail-closed* (`VERIFYPEER=1`, `VERIFYHOST=2`) com CA bundle embutido em `romfs:/cacert.pem`, parser JSON em streaming para `titledb`, cache de token OAuth e de pastas em sessão, e `?fields=id` nas respostas da API.
+- **Leve e com rede segura:** arquivos passam em blocos pequenos, sem carregar o save inteiro na memória; saves `>= 5 MB` são enviados em partes de 2 MB e continuam de onde pararam se a rede cair. A validação TLS é obrigatória, com os certificados embutidos no `.nro`.
 - **Auto-Updater Nativo (GitHub Releases + SHA-256):** Verificação assíncrona com regra SemVer anti-downgrade, sanitização de release notes Markdown com quebra de linha por pixel e rolagem no modal, verificação fail-closed de cabeçalho `NRO0`, tamanho e checksum criptográfico `.nro.sha256` em streaming, substituição atômica e recarga via `envSetNextLoad`.
-- **Autenticação OAuth 2.0 Nativa (Device Flow):** Pareamento seguro via código de ativação em `google.com/device` (RFC 8628) e recuperação automática de pastas/arquivos na lixeira (`PATCH {"trashed": false}`).
+- **Autenticação OAuth 2.0 (Device Flow):** pareamento por código em `google.com/device` (RFC 8628). Se a pasta de saves estiver na lixeira do Drive, o app a recupera.
 - **Interface Gráfica Horizon OS Native (60 FPS):** Ícones vetoriais SDF sem sprites/imagens externas, micro-animações, Touchscreen completo, cache persistente de camada estática validado pixel a pixel em `1280x720` (Portátil) e `1920x1080` (Dock), com extração de ícones via `ns:app`.
-- **Execução Assíncrona Não-Bloqueante:** Processamento de I/O e transferências em threads dedicadas, com suporte a cancelamento imediato a qualquer momento pelo botão `(B)`.
+- **Tela sempre respondendo:** rede e disco rodam fora da thread da interface, e o botão `(B)` cancela a operação em andamento.
 
 ---
 
@@ -53,10 +54,11 @@ sdmc:/
       └── gdrive-sync/
            ├── config.json              # Credenciais OAuth e configurações locais
            ├── custom_titles.json       # Overrides locais de Title ID -> Nome do Jogo (opcional)
-           ├── titledb_cache.json       # Cache enxuto de Title IDs em streaming (opcional)
+           ├── titledb_cache.json       # Lista de Title IDs para os logs (opcional)
            ├── manifest.json            # Manifesto local SHA-256 / CRC32 (gerado automaticamente)
-           ├── sync.log                 # Log de sincronização e retenção (gerado automaticamente)
-           ├── restore.log              # Log de restauração transacional (gerado automaticamente)
+           ├── backups/                 # Cópias feitas antes de cada restauração
+           ├── sync.log                 # Log de sincronização (sync.log.old guarda a parte anterior)
+           ├── restore.log              # Log de restauração (idem)
            └── cacert.pem               # Override opcional de CAs TLS (bundle padrão já embutido em romfs:/cacert.pem no .nro)
 ```
 
@@ -116,7 +118,7 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
 > [!IMPORTANT]
 > Leia as orientações abaixo antes de utilizar o **gdrive-sync** como único destino dos seus saves.
 
-- **Validação TLS Fail-Closed & CA Bundle Embutido:** Todas as conexões HTTPS (`DriveClient`, `Updater` e `TitleResolver`) exigem validação estrita de certificado e hostname (`CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2`), utilizando o bundle de CAs oficial embutido em `romfs:/cacert.pem` dentro do `.nro` (ou override opcional em `sdmc:/config/gdrive-sync/cacert.pem`) e abortando caso nenhum CA válido esteja disponível.
+- **Validação TLS Fail-Closed & CA Bundle Embutido:** Todas as conexões HTTPS (Google Drive, login e atualizador) exigem validação estrita de certificado e hostname (`CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2`), utilizando o bundle de CAs oficial embutido em `romfs:/cacert.pem` dentro do `.nro` (ou override opcional em `sdmc:/config/gdrive-sync/cacert.pem`) e abortando caso nenhum CA válido esteja disponível.
 - **Armazenamento Local em Texto Plano (`config.json`):** O Nintendo Switch não oferece um cofre/keychain nativo do sistema para aplicativos Homebrew de terceiros. Por essa limitação da plataforma, `client_secret`, `access_token` e `refresh_token` permanecem gravados em texto plano no arquivo `sdmc:/config/gdrive-sync/config.json`.
 - **Escopo OAuth Estritamente Restrito (`drive.file`):** O aplicativo solicita apenas o escopo `https://www.googleapis.com/auth/drive.file`. Isso garante que o **gdrive-sync** enxerga e manipula exclusivamente os arquivos e pastas criados por ele mesmo — sem qualquer permissão de leitura ou escrita sobre o restante do seu Google Drive.
 - **Proteja seu Cartão SD e Arquivo de Configuração:** Nunca compartilhe imagens do cartão SD nem envie `config.json` para terceiros, repositórios públicos ou fóruns de suporte.
@@ -140,19 +142,31 @@ Insira os valores obtidos no arquivo `sdmc:/config/gdrive-sync/config.json`:
 | **Botão (+)** | Encerra o aplicativo |
 
 ### Ações de Rotina:
-- **Backup Completo:** Identifica todos os saves do usuário ativo e envia para a nuvem.
-- **Restaurar da Nuvem:** Compara saves do Drive vs. console e restaura por título ou em lote.
-- **Gerenciar por Jogo:** Vitrine com miniaturas `ns:app` e lista detalhada por título com envio individual e histórico.
-- **Vincular Conta Google (`Y`):** Inicia o fluxo de pareamento OAuth Device Flow (`google.com/device`).
+- **Backup Completo:** Envia os saves do perfil ativo e os saves do console que mudaram.
+- **Restaurar da Nuvem:** Compara os saves do Drive com os do console e restaura um jogo ou todos.
+- **Gerenciar por Jogo:** Lista de saves com envio individual e acesso às versões.
+- **Vincular Conta Google (`Y`):** Inicia o pareamento (`google.com/device`).
 
-### Tela de Seleção por Jogo
+### Gerenciar por Jogo
 
 | Comando | Ação |
 | :--- | :--- |
-| **D-Pad / Analógico Cima/Baixo** | Percorre a lista de jogos instalados |
-| **Botão (A)** | Sincroniza o save do jogo selecionado |
-| **Botão (X)** | Abre o histórico de versões e snapshots na nuvem |
-| **Botão (B)** | Retorna para a Tela Principal |
+| **D-Pad / Analógico Cima/Baixo** | Percorre a lista |
+| **Botão (A)** | Envia o save selecionado |
+| **Botão (X)** | Abre as versões do jogo (Drive e cartão SD) |
+| **Botão (B)** | Volta para a tela principal |
+
+### Restaurar da Nuvem e Versões do Jogo
+
+| Comando | Ação |
+| :--- | :--- |
+| **Botão (A)** | Restaura o item selecionado, depois de confirmar |
+| **Botão (Y)** | Restaura todos os que estão mais novos na nuvem, depois de confirmar (só na lista da nuvem) |
+| **Botão (-)** | Abre as versões do jogo selecionado (só na lista da nuvem) |
+| **Botão (X)** | Consulta o Drive de novo |
+| **Botão (B)** | Volta |
+
+"Restaurar Todos" pula conflitos, saves do console que estão mais novos e backups de outro perfil. Esses casos só são restaurados um a um.
 
 ### Modal de Operação em Andamento
 - **Botão (B):** Cancela a transferência imediatamente sem corromper arquivos.
@@ -166,12 +180,15 @@ Os backups são organizados na pasta raiz configurada (padrão: `Switch Saves/`)
 ```text
 Google Drive/
  └── Switch Saves/
-      ├── save_01006F8002326000.zip                  # Snapshot raiz do título (atualizado via PATCH)
-      └── 01006F8002326000/                         # Diretório do Title ID
-           └── 0123456789ABCDEFFEDCBA9876543210/     # Diretório do Account UID
-                ├── 01006F8002326000_..._1762164930_1A2B3C4D.zip # Versão histórica 1
-                └── 01006F8002326000_..._1762165930_9F8E7D6C.zip # Versão histórica 2
+      ├── save_01006F8002326000_0123456789ABCDEFFEDCBA9876543210.zip   # Backup atual deste perfil
+      └── 01006F8002326000/                          # Title ID
+           └── 0123456789ABCDEFFEDCBA9876543210/      # Perfil (ou DEVICE, para saves do console)
+                ├── 01006F8002326000_..._1762164930_1A2B3C4D.zip   # Versão histórica 1
+                └── 01006F8002326000_..._1762165930_9F8E7D6C.zip   # Versão histórica 2
 ```
+
+- **Vindo da versão 0.4.2 ou anterior:** os arquivos antigos `save_<TitleID>.zip` continuam no Drive e podem ser restaurados. Eles não dizem de qual perfil são, por isso não são alterados: o primeiro backup depois da atualização envia cada save uma vez, já com o nome novo.
+- **Dois consoles na mesma conta:** o identificador do perfil muda de um console para o outro. Os backups do outro console aparecem como "De outro perfil" e podem ser restaurados um a um.
 
 ---
 
@@ -194,9 +211,9 @@ Se um `Title ID` não constar em `custom_titles.json` nem em `titledb_cache.json
 
 | Opção / Variável | Descrição | Padrão |
 | :--- | :--- | :--- |
-| `--force` / `GDRIVE_SYNC_FORCE=1` | Sobrepõe a trava anti-corrupção caso um save tenha diminuído legitimamente mais que `max_size_drop_percent`. | Desativado |
-| `--dry-run` / `GDRIVE_SYNC_DRY_RUN=1` | Simula a rotação de histórico registrando no log quais snapshots seriam mantidos (`recent_top5` / `weekly_snapshot`) ou enviados para a lixeira, sem alterar o Drive. | Desativado |
-| `max_snapshots` | Quantidade de backups recentes mantidos por `Title ID` (`0` = retenção ilimitada). | `5` |
+| `--force` / `"force_upload": true` no `config.json` | Ignora sempre a trava de queda de tamanho. Para liberar só um envio, use a confirmação que aparece na tela. | Desativado |
+| `--dry-run` / `"dry_run": true` no `config.json` | Registra no log quais versões antigas iriam para a lixeira, sem mover nada. Os backups continuam sendo enviados. | Desativado |
+| `max_snapshots` | Quantidade de backups recentes mantidos por jogo e perfil (`0` = retenção ilimitada). | `5` |
 | `max_weekly_snapshots` / `GDRIVE_SYNC_MAX_WEEKLY_SNAPSHOTS` | Quantidade máxima de snapshots semanais ISO-8601 distintos preservados além dos 5 recentes. | `8` |
 | `max_size_drop_percent` / `GDRIVE_SYNC_MAX_SIZE_DROP_PERCENT` | Percentual máximo de redução de tamanho permitido antes do bloqueio preventivo contra save truncado/corrompido. | `30` |
 

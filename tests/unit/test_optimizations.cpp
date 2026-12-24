@@ -80,10 +80,10 @@ TEST_CASE("ZipUtil - Digest em Passe Unico e Compressao Streaming Sem Pre-Leitur
     REQUIRE(verifiedBytes == bigPayload.size() + 23ULL);
     REQUIRE(verifiedFiles == 2ULL);
 
-    uint64_t centralBytes = 0, centralFiles = 0;
-    REQUIRE(Storage::ZipUtil::inspectZipUncompressedSize(zipPath.string(), centralBytes, centralFiles));
-    REQUIRE(centralBytes == verifiedBytes);
-    REQUIRE(centralFiles == 2ULL);
+    Storage::ZipUtil::ZipInfo central;
+    REQUIRE(Storage::ZipUtil::inspectZip(zipPath.string(), central));
+    REQUIRE(central.bytes == verifiedBytes);
+    REQUIRE(central.files == 2ULL);
 
     fs::path restoreDir = root / "restore_dst";
     REQUIRE(Storage::ZipUtil::unzipToDirectory(zipPath.string(), restoreDir.string()));

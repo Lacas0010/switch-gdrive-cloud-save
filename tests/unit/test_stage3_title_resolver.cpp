@@ -68,35 +68,20 @@ TEST_CASE("TitleResolver - Parsing titledb, custom_titles.json e Fallback", "[st
     REQUIRE(resolver.formatTitleForLog(0x0100DEADBEEF0000ULL) ==
             "Título Desconhecido [0100DEADBEEF0000]");
 
-    // 4. Falha simulada de rede mantém o cache local intacto silenciosamente
-    bool fetchCalled = false;
-    bool okAfterNetFail = resolver.refreshRemoteCacheIfStale(0, [&](std::string_view, std::string&) {
-        fetchCalled = true;
-        return false; // simula console offline / timeout
-    });
-    REQUIRE(fetchCalled);
-    REQUIRE(okAfterNetFail);
-    REQUIRE(resolver.resolveName(0x01007EF00011E000ULL) == "The Legend of Zelda: Breath of the Wild");
-
-    // 5. Atualização remota bem-sucedida no formato aninhado oficial blawar/titledb
-    const std::string blawarPayload =
+    // 4. Formato aninhado do blawar/titledb também é aceito como arquivo local
+    writeJsonFile(
+        cachePath,
         "{\n"
         "  \"0\": {\"id\": \"01009B90006DC000\", \"name\": \"Metroid Dread\"},\n"
         "  \"1\": {\"id\": \"0100A3D008C5C000\", \"name\": \"Mario Kart 8 Deluxe\"}\n"
-        "}\n";
-    bool okRefresh = resolver.refreshRemoteCacheIfStale(0, [&](std::string_view, std::string& outBody) {
-        outBody = blawarPayload;
-        return true;
-    });
-    REQUIRE(okRefresh);
-    REQUIRE(resolver.formatTitleForLog(0x01009B90006DC000ULL) == "Metroid Dread [01009B90006DC000]");
-
-    // Garante que o cache atualizado foi persistido atomicamente em disco
-    Utils::TitleResolver reloaded("", cachePath, "");
-    REQUIRE(reloaded.resolveName(0x0100A3D008C5C000ULL) == "Mario Kart 8 Deluxe");
+        "}\n"
+    );
+    Utils::TitleResolver nested("", cachePath);
+    REQUIRE(nested.formatTitleForLog(0x01009B90006DC000ULL) == "Metroid Dread [01009B90006DC000]");
+    REQUIRE(nested.resolveName(0x0100A3D008C5C000ULL) == "Mario Kart 8 Deluxe");
 
     // Verifica arquivos reais do repositório (custom_titles.json + data/titledb_cache.json)
-    Utils::TitleResolver repoResolver("custom_titles.json", "data/titledb_cache.json", "");
+    Utils::TitleResolver repoResolver("custom_titles.json", "data/titledb_cache.json");
     REQUIRE(repoResolver.resolveName(0x0100000000000001ULL) == "Pokémon Pokopia");
     REQUIRE(repoResolver.resolveName(0x0100F43008C44000ULL) == "Pokémon Legends: Z-A");
     REQUIRE(repoResolver.resolveName(0x01007EF00011E000ULL) == "The Legend of Zelda: Breath of the Wild");

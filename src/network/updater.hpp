@@ -81,7 +81,6 @@ namespace Network {
         bool isBusy() const noexcept { return m_isBusy.load(std::memory_order_relaxed); }
         UpdateProgress getProgress() const;
         const std::string& getTargetNroPath() const noexcept { return m_targetNroPath; }
-        const std::string& getCurrentVersion() const noexcept { return m_currentVersion; }
 
         // Utilitários puros e testáveis
         static constexpr size_t kMaxChecksumFileBytes = 4096U;

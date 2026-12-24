@@ -36,7 +36,7 @@ namespace UI {
                 }
             }
 #endif
-            std::string uidStr = Storage::SaveManager::formatUid(uid);
+            std::string uidStr = Storage::formatUid(uid);
             bool allZero = uidStr.empty() || std::all_of(uidStr.begin(), uidStr.end(), [](char c) { return c == '0'; });
             if (allZero) {
                 return "Não identificado";
@@ -75,8 +75,8 @@ namespace UI {
 
         std::time_t latestTs = 0;
         for (const auto& info : m_detectedGames) {
-            if (info.lastModified > latestTs) {
-                latestTs = info.lastModified;
+            if (info.lastBackup > latestTs) {
+                latestTs = info.lastBackup;
             }
         }
         m_lastBackupTime = latestTs;

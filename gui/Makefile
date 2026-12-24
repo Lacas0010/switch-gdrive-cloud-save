@@ -19,7 +19,7 @@ ROMFS           := romfs
 
 APP_TITLE       := Google Drive Sync
 APP_AUTHOR      := Lacas0010
-APP_VERSION     := 0.4.2
+APP_VERSION     := 0.5.0
 
 DEBUG           ?= 0
 ifeq ($(DEBUG),1)
@@ -63,9 +63,11 @@ CPPFILES        := ../src/main.cpp \
                    ../src/core/sync_intelligence.cpp \
                    ../src/network/curl_session.cpp \
                    ../src/network/drive_client.cpp \
+                   ../src/network/http_transport.cpp \
                    ../src/network/oauth_manager.cpp \
                    ../src/network/resumable_upload.cpp \
                    ../src/network/updater.cpp \
+                   ../src/storage/save_fs.cpp \
                    ../src/storage/save_manager.cpp \
                    ../src/storage/sha256.cpp \
                    ../src/storage/space_guard.cpp \
@@ -78,6 +80,8 @@ CPPFILES        := ../src/main.cpp \
                    ../src/ui/screen_select.cpp \
                    ../src/ui/screen_restore.cpp \
                    ../src/ui/ui_manager.cpp \
+                   ../src/utils/atomic_file.cpp \
+                   ../src/utils/json.cpp \
                    ../src/utils/log.cpp \
                    ../src/utils/time_util.cpp \
                    ../src/utils/title_resolver.cpp

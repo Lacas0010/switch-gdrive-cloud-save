@@ -87,12 +87,6 @@ int main(int argc, char* argv[]) {
         }
         Storage::SaveManager saveManager;
         Core::SyncEngine syncEngine(driveClient, saveManager, stateMachine);
-        if (cliForce || driveClient.isForceUploadEnabled()) {
-            syncEngine.setForceUpload(true);
-        }
-        if (cliDryRun || driveClient.isDryRunEnabled()) {
-            syncEngine.setDryRun(true);
-        }
         Network::Updater updater(selfNroPath);
         UI::UIManager uiManager(stateMachine, syncEngine, driveClient, saveManager, updater);
 
@@ -111,6 +105,7 @@ int main(int argc, char* argv[]) {
         int lastTouchY = 0;
 
         while (appletMainLoop()) {
+            const u64 frameStart = armGetSystemTick();
             frameCount++;
             padUpdate(&pad);
             u64 kDown = padGetButtonsDown(&pad);
@@ -156,7 +151,10 @@ int main(int argc, char* argv[]) {
             }
             uiManager.render();
 
-            svcSleepThread(16'000'000ULL); // 16ms = ~60 FPS e yield para o scheduler do Horizon OS
+            // render() já espera o vsync. A pausa só entra se o quadro não esperou (ex.: sem framebuffer),
+            // para não ocupar um núcleo inteiro à toa.
+            const u64 spentNs = armTicksToNs(armGetSystemTick() - frameStart);
+            if (spentNs < 4'000'000ULL) svcSleepThread(static_cast<s64>(16'000'000ULL - spentNs));
         }
 
         char endBuf[64];

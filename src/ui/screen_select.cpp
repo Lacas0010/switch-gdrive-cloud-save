@@ -46,11 +46,11 @@ namespace UI {
         return h;
     }
 
-    u64 ScreenSelect::getSelectedTitleId() const noexcept {
+    Storage::SaveKey ScreenSelect::getSelectedKey() const noexcept {
         if (m_selectedIndex >= 0 && m_selectedIndex < static_cast<int>(m_games.size())) {
-            return m_games[static_cast<size_t>(m_selectedIndex)].titleId;
+            return m_games[static_cast<size_t>(m_selectedIndex)].key();
         }
-        return 0;
+        return {};
     }
 
     void ScreenSelect::handleInput(u64 kDown) {
@@ -152,9 +152,9 @@ namespace UI {
 
         char countBuf[48];
         if (m_games.size() == 1) {
-            std::snprintf(countBuf, sizeof(countBuf), "1 título detectado");
+            std::snprintf(countBuf, sizeof(countBuf), "1 save detectado");
         } else {
-            std::snprintf(countBuf, sizeof(countBuf), "%zu títulos detectados", m_games.size());
+            std::snprintf(countBuf, sizeof(countBuf), "%zu saves detectados", m_games.size());
         }
         int countH = m_display.s(16);
         int countW = m_display.getFont().measureTextWidth(countBuf, countH);
@@ -228,7 +228,8 @@ namespace UI {
                 // Título e metadados com ícone Clock (sem ponto separador ASCII)
                 int textX = iconX + iconSize + m_display.s(18);
                 int textMaxW = std::max(m_display.s(80), btnX - textX - m_display.s(18));
-                m_display.drawTextTruncated(textX, y + m_display.s(18), meta.name, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
+                const std::string title = m_games[static_cast<size_t>(i)].isDeviceSave ? meta.name + " (save do console)" : meta.name;
+                m_display.drawTextTruncated(textX, y + m_display.s(18), title, m_display.s(19), textMaxW, Colors::TEXT_PRIMARY);
 
                 std::string verText = "Versão " + meta.version;
                 int subY = y + m_display.s(50);
@@ -240,8 +241,8 @@ namespace UI {
                 int clockSz = m_display.s(14);
                 Icons::drawClock(m_display, clockX + clockSz / 2, subY + m_display.s(8), clockSz, Colors::TEXT_MUTED);
 
-                std::time_t ts = m_games[static_cast<size_t>(i)].lastModified;
-                std::string tsStr = "Último Backup: " + Utils::TimeUtil::formatUtcDateTime(ts);
+                std::time_t ts = m_games[static_cast<size_t>(i)].lastBackup;
+                std::string tsStr = "Último Backup: " + (ts > 0 ? Utils::TimeUtil::formatUtcDateTime(ts) : std::string("nunca"));
                 int dateX = clockX + clockSz + m_display.s(7);
                 m_display.drawTextTruncated(dateX, subY, tsStr, subH, std::max(m_display.s(40), textX + textMaxW - dateX), Colors::TEXT_SECONDARY);
             }

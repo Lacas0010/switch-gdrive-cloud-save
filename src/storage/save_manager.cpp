@@ -2,50 +2,17 @@
 #include "space_guard.hpp"
 #include "zip_util.hpp"
 #include "../core/safety_guards.hpp"
+#include "../utils/app_paths.hpp"
 #include "../utils/log.hpp"
 #include "../utils/time_util.hpp"
+#include <algorithm>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 #include <sys/stat.h>
 
-#if defined(_WIN32)
-#include <direct.h>
-#define MKDIR_M(p) _mkdir(p)
-#else
-#define MKDIR_M(p) mkdir(p, 0777)
-#endif
-
 namespace Storage {
-
-    SaveManager::SaveManager()
-        : m_timestampsPath("sdmc:/config/gdrive-sync/timestamps.json") {
-        loadTimestamps();
-    }
-
-    SaveManager::~SaveManager() {
-        saveTimestamps();
-    }
-
-    std::string SaveManager::formatUid(const AccountUid& uid) {
-        char buf[33];
-        std::snprintf(buf, sizeof(buf), "%016llX%016llX",
-                      static_cast<unsigned long long>(uid.uid[0]),
-                      static_cast<unsigned long long>(uid.uid[1]));
-        return std::string(buf);
-    }
-
-    AccountUid SaveManager::parseUid(std::string_view str) {
-        AccountUid uid{};
-        if (str.length() >= 32) {
-            std::string s(str);
-            std::string hiStr = s.substr(0, 16);
-            std::string loStr = s.substr(16, 16);
-            uid.uid[0] = std::strtoull(hiStr.c_str(), nullptr, 16);
-            uid.uid[1] = std::strtoull(loStr.c_str(), nullptr, 16);
-        }
-        return uid;
-    }
 
     bool SaveManager::getActiveAccount(AccountUid& outUid) {
 #ifdef __SWITCH__
@@ -92,372 +59,258 @@ namespace Storage {
 
     std::vector<GameSaveInfo> SaveManager::listAvailableSaves(const AccountUid& uid) {
         std::vector<GameSaveInfo> results;
-#ifdef __SWITCH__
-        FsSaveDataInfoReader reader;
-        Result rc = fsOpenSaveDataInfoReader(&reader, FsSaveDataSpaceId_User);
-        if (R_FAILED(rc)) {
-            return results;
-        }
-        auto readerGuard = Core::makeScopeGuard([&reader]() {
-            fsSaveDataInfoReaderClose(&reader);
-        });
+        std::vector<SaveRef> refs;
+        if (!saveFileSystem().enumerate(refs)) return results;
 
-        FsSaveDataInfo infoBuffer[32];
-        s64 totalRead = 0;
-
-        while (true) {
-            s64 count = 0;
-            rc = fsSaveDataInfoReaderRead(&reader, infoBuffer, 32, &count);
-            if (R_FAILED(rc) || count == 0) break;
-
-            for (s64 i = 0; i < count; ++i) {
-                const auto& item = infoBuffer[i];
-                if (item.save_data_type != FsSaveDataType_Account) {
-                    continue;
-                }
-
-                if (item.uid.uid[0] == uid.uid[0] && item.uid.uid[1] == uid.uid[1]) {
-                    GameSaveInfo info;
-                    info.titleId = item.application_id;
-                    info.uid = uid;
-                    info.uidStr = formatUid(uid);
-                    info.lastModified = getLocalSaveTimestamp(info.titleId, uid);
-                    info.sizeBytes = static_cast<size_t>(item.size);
-                    results.push_back(info);
-                }
+        for (const auto& ref : refs) {
+            // Save de dispositivo é único no console e vale para qualquer perfil
+            if (ref.key.kind == SaveKind::ACCOUNT &&
+                (ref.key.uid.uid[0] != uid.uid[0] || ref.key.uid.uid[1] != uid.uid[1])) {
+                continue;
             }
-            totalRead += count;
+            GameSaveInfo info;
+            info.titleId = ref.key.titleId;
+            info.uid = ref.key.uid;
+            info.isDeviceSave = ref.key.kind == SaveKind::DEVICE;
+            info.sizeBytes = static_cast<size_t>(ref.sizeBytes);
+            ManifestEntry entry;
+            if (m_manifest.getEntry(ownerTag(ref.key), ref.key.titleId, entry)) info.lastBackup = entry.lastSyncedModifiedTime;
+            results.push_back(info);
         }
-#else
-        // Mock de teste de desenvolvimento
-        GameSaveInfo s1;
-        s1.titleId = 0x01006F8002326000ULL; // Super Smash Bros
-        s1.uid = uid;
-        s1.uidStr = formatUid(uid);
-        s1.lastModified = 1762164930;
-        results.push_back(s1);
-
-        GameSaveInfo s2;
-        s2.titleId = 0x0100000000010000ULL; // Super Mario Odyssey
-        s2.uid = uid;
-        s2.uidStr = formatUid(uid);
-        s2.lastModified = 1762163000;
-        results.push_back(s2);
-#endif
         return results;
     }
 
-    bool SaveManager::getLocalSaveStats(u64 titleId, const AccountUid& uid, size_t& outBytes, std::time_t& outLastModified) {
-        outBytes = 0;
-        outLastModified = getLocalSaveTimestamp(titleId, uid);
-#ifdef __SWITCH__
-        Core::ScopedMountedSave mountGuard(titleId, uid, true);
-        if (!mountGuard.isMounted()) {
-            return false;
-        }
-        std::vector<std::string> files;
-        ZipUtil::listFilesRecursive("save:/", "", files);
-        std::time_t newestFileTime = 0;
-        for (const auto& rel : files) {
-            std::string fullPath = "save:/" + rel;
-            struct stat st{};
-            if (stat(fullPath.c_str(), &st) == 0) {
-                outBytes += static_cast<size_t>(st.st_size);
-                if (st.st_mtime > newestFileTime) {
-                    newestFileTime = st.st_mtime;
-                }
+    LocalSaveStats SaveManager::getLocalSaveStats(const SaveKey& key, const std::atomic<bool>* cancelToken) {
+        const std::string cacheKey = ownerTag(key) + "_" + std::to_string(static_cast<unsigned long long>(key.titleId));
+        SaveProperties props;
+        const bool hasProps = saveFileSystem().readProperties(key, props);
+        if (hasProps) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            auto it = m_statsCache.find(cacheKey);
+            if (it != m_statsCache.end() &&
+                it->second.commitId == props.commitId &&
+                it->second.commitTime == props.lastCommitTime) {
+                return it->second.stats;
             }
         }
-        if (newestFileTime > outLastModified) {
-            outLastModified = newestFileTime;
-        }
-        return true;
-#else
-        outBytes = 4096;
-        return outLastModified > 0;
-#endif
-    }
 
-    std::time_t SaveManager::getLocalSaveTimestamp(u64 titleId, const AccountUid& uid) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        (void)uid;
-        auto it = m_timestamps.find(titleId);
-        if (it != m_timestamps.end()) {
-            return it->second;
-        }
-        return 0;
-    }
-
-    void SaveManager::setLocalSaveTimestamp(u64 titleId, std::time_t ts) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_timestamps[titleId] = ts;
-        saveTimestamps();
-    }
-
-    void SaveManager::loadTimestamps() {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_timestamps.clear();
-
-        auto fp = Core::openFile(m_timestampsPath.c_str(), "r");
-        if (!fp) return;
-
-        char line[256];
-        while (std::fgets(line, sizeof(line), fp.get())) {
-            unsigned long long tid = 0;
-            long long ts = 0;
-            if (std::sscanf(line, " \"%llx\": %lld", &tid, &ts) == 2 ||
-                std::sscanf(line, " \"%llX\": %lld", &tid, &ts) == 2) {
-                m_timestamps[tid] = static_cast<std::time_t>(ts);
-            }
-        }
-    }
-
-    void SaveManager::saveTimestamps() {
-        MKDIR_M("sdmc:/config");
-        MKDIR_M("sdmc:/config/gdrive-sync");
-
-        std::string tmpPath = m_timestampsPath + ".tmp";
-        std::string bakPath = m_timestampsPath + ".bak";
-        bool renamed = false;
-        auto tmpGuard = Core::makeScopeGuard([&]() {
-            if (!renamed) {
-                std::remove(tmpPath.c_str());
-            }
-        });
-
+        LocalSaveStats stats;
+        stats.modifiedTime = hasProps ? props.lastCommitTime : 0;
         {
-            auto fp = Core::openFile(tmpPath.c_str(), "w");
-            if (!fp) return;
-
-            std::fprintf(fp.get(), "{\n");
-            size_t idx = 0;
-            for (const auto& [tid, ts] : m_timestamps) {
-                std::fprintf(fp.get(), "  \"%016llX\": %lld%s\n",
-                             static_cast<unsigned long long>(tid),
-                             static_cast<long long>(ts),
-                             (idx + 1 < m_timestamps.size() ? "," : ""));
-                idx++;
+            ScopedSave mount(key, SaveAccess::READ_ONLY);
+            stats.exists = (mount.status() != SaveMountStatus::NOT_FOUND);
+            if (!mount.isMounted()) return stats;
+            std::vector<std::string> files;
+            stats.readable = ZipUtil::listFilesRecursive(mount.root(), "", files);
+            stats.empty = stats.readable && files.empty();
+            if (stats.readable && !stats.empty) {
+                stats.hasCrc = ZipUtil::calculateDirectoryCrc32(mount.root(), stats.crc32, stats.bytes, cancelToken);
             }
-            std::fprintf(fp.get(), "}\n");
-            if (std::fflush(fp.get()) != 0 || std::ferror(fp.get())) {
-                return;
+        }
+        if (hasProps && (stats.hasCrc || stats.empty)) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_statsCache[cacheKey] = CachedStats{props.commitId, props.lastCommitTime, stats};
+        }
+        return stats;
+    }
+
+    namespace {
+        // Quanto pode ser gravado em um commit, com folga para os metadados do sistema de arquivos
+        uint64_t commitBudget(uint64_t journalBytes) noexcept {
+            constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+            if (journalBytes == 0U) return kMiB / 2U; // Desconhecido: assume pequeno
+            const uint64_t budget = journalBytes > 2U * kMiB ? journalBytes - kMiB : journalBytes / 2U;
+            return std::max<uint64_t>(budget, 128ULL * 1024ULL);
+        }
+
+        constexpr char kBackupMark[] = "_before_restore_";
+        constexpr size_t kMaxLocalBackups = 5;
+
+        std::string titleHex(u64 titleId) {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), "%016llX", static_cast<unsigned long long>(titleId));
+            return buf;
+        }
+
+        // <TID>_<DONO>_before_restore_<ts>.zip, sem nunca reaproveitar um nome existente
+        std::string preventiveBackupPath(const SaveKey& key) {
+            const std::string prefix = Utils::AppPaths::backups() + "/" + titleHex(key.titleId) + "_" + ownerTag(key) + kBackupMark;
+            struct stat st{};
+            for (long long ts = static_cast<long long>(Utils::TimeUtil::getNowUtc());; ++ts) {
+                std::string path = prefix + std::to_string(ts) + ".zip";
+                if (stat(path.c_str(), &st) != 0) return path;
             }
         }
 
-        std::remove(bakPath.c_str());
-        bool movedOrig = (std::rename(m_timestampsPath.c_str(), bakPath.c_str()) == 0);
-        if (std::rename(tmpPath.c_str(), m_timestampsPath.c_str()) != 0) {
-            if (movedOrig) {
-                std::rename(bakPath.c_str(), m_timestampsPath.c_str());
-            }
-            return;
+        std::string describeMountFailure(const ScopedSave& mount) {
+            char buf[176];
+            std::snprintf(buf, sizeof(buf),
+                          mount.status() == SaveMountStatus::NOT_FOUND
+                              ? "Este perfil não tem save do jogo e não foi possível criá-lo: abra o jogo 1x antes de restaurar (0x%X)."
+                              : "Falha ao montar o save (rc=0x%X). Feche o jogo se estiver aberto.",
+                          static_cast<unsigned int>(mount.lastError()));
+            return buf;
         }
-        renamed = true;
-        std::remove(bakPath.c_str());
+
+        // Mantém só os backups preventivos mais novos deste save. Nunca apaga o recém-criado (o relógio
+        // do console pode estar atrasado) nem os arquivos antigos, que não dizem de quem são.
+        void pruneLocalBackups(const SaveKey& key, const std::string& justCreated) {
+            size_t kept = justCreated.empty() ? 0U : 1U;
+            for (const LocalBackup& b : SaveManager::listLocalBackups(key)) {
+                if (!b.ownerKnown || b.path == justCreated || ++kept <= kMaxLocalBackups) continue;
+                if (std::remove(b.path.c_str()) == 0) Utils::Logger::logRestore(key.titleId, "Backup preventivo antigo removido: " + b.path);
+            }
+        }
+
+        // Troca todo o conteúdo do save montado pelo do ZIP e grava com commit
+        bool replaceContents(
+            ScopedSave& mount,
+            std::string_view zipPath,
+            const ZipUtil::CommitPlan* plan,
+            const std::atomic<bool>* cancelToken,
+            std::string& outError
+        ) {
+            if (!ZipUtil::cleanDirectory(mount.root())) {
+                outError = "não foi possível limpar o save";
+                return false;
+            }
+            if (plan && !plan->commit()) {
+                outError = "falha ao gravar o save no console";
+                return false;
+            }
+            if (!ZipUtil::unzipToDirectory(zipPath, mount.root(), cancelToken, plan, &outError)) return false;
+            if (!mount.commit()) {
+                outError = "falha ao gravar o save no console";
+                return false;
+            }
+            return true;
+        }
+    } // namespace
+
+    std::vector<LocalBackup> SaveManager::listLocalBackups(const SaveKey& key) {
+        std::vector<LocalBackup> out;
+        const std::string dirPath = Utils::AppPaths::backups();
+        DIR* dir = opendir(dirPath.c_str());
+        if (!dir) return out;
+        auto guard = Core::makeScopeGuard([dir]() { closedir(dir); });
+
+        const std::string own = titleHex(key.titleId) + "_" + ownerTag(key) + kBackupMark;
+        const std::string legacy = titleHex(key.titleId) + kBackupMark;
+        while (const struct dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            const bool isOwn = name.compare(0U, own.size(), own) == 0;
+            if (!isOwn && name.compare(0U, legacy.size(), legacy) != 0) continue;
+            const size_t digits = isOwn ? own.size() : legacy.size();
+            if (name.size() <= digits + 4U || name.compare(name.size() - 4U, 4U, ".zip") != 0) continue;
+
+            LocalBackup b;
+            b.path = dirPath + "/" + name;
+            b.createdAt = static_cast<std::time_t>(std::strtoll(name.c_str() + digits, nullptr, 10));
+            b.ownerKnown = isOwn;
+            struct stat st{};
+            if (b.createdAt <= 0 || stat(b.path.c_str(), &st) != 0 || st.st_size <= 0) continue;
+            b.sizeBytes = static_cast<size_t>(st.st_size);
+            out.push_back(std::move(b));
+        }
+        std::sort(out.begin(), out.end(), [](const LocalBackup& a, const LocalBackup& b) { return a.createdAt > b.createdAt; });
+        return out;
     }
 
     TransactionalRestoreResult SaveManager::restoreSaveFromZip(
-        u64 titleId,
-        const AccountUid& uid,
-        std::string_view localZipPath,
-        const std::atomic<bool>* cancelToken
+        const SaveKey& requestedKey,
+        std::string_view zipPath,
+        const std::atomic<bool>* cancelToken,
+        const ISpaceProvider* spaceProvider
     ) {
         Core::AutoSleepGuard sleepGuard;
         TransactionalRestoreResult res;
-        u64 baseTitleId = ((titleId & 0x800ULL) != 0) ? (titleId & ~0x800ULL) : titleId;
+        SaveKey key = requestedKey;
+        key.titleId &= ~0x800ULL; // Title ID de atualização -> Title ID base
 
-        // 1. Validacao do arquivo zip baixado
-        struct stat st;
-        std::string zipStr(localZipPath);
-        if (stat(zipStr.c_str(), &st) != 0 || st.st_size == 0) {
-            res.success = false;
-            res.errorMessage = "Arquivo zip de restauracao vazio ou inexistente.";
-            Utils::Logger::logRestore(baseTitleId, res.errorMessage);
+        auto fail = [&](std::string message) {
+            Utils::Logger::logRestore(key.titleId, message);
+            res.errorMessage = std::move(message);
             return res;
+        };
+
+        // 1. O ZIP inteiro é conferido antes de abrir o save
+        std::string err;
+        ZipUtil::ZipInfo info;
+        if (!ZipUtil::verifyZipIntegrity(zipPath, nullptr, nullptr, &err, cancelToken) || !ZipUtil::inspectZip(zipPath, info, &err)) {
+            return fail("Backup inválido, nada foi alterado: " + err);
         }
 
-        u32 checkCrc = 0;
-        if (!ZipUtil::calculateFileCrc32(localZipPath, checkCrc)) {
-            res.success = false;
-            res.errorMessage = "Arquivo zip corrompido (falha de checksum CRC32).";
-            Utils::Logger::logRestore(baseTitleId, res.errorMessage);
-            return res;
+        // 2. Monta somente o save desta identidade (perfil + jogo), criando-o se não existir
+        SaveProperties props;
+        const bool hasProps = saveFileSystem().readProperties(key, props);
+        ScopedSave mount(key, SaveAccess::READ_WRITE_CREATE);
+        if (!mount.isMounted()) return fail(describeMountFailure(mount));
+        if (!hasProps) saveFileSystem().readProperties(key, props); // Acabou de ser criado
+
+        const HorizonSpaceProvider defaultSpace;
+        if (!preflightRestoreSpaceCheck(zipPath, mount.root(), spaceProvider ? *spaceProvider : defaultSpace, err)) return fail(err);
+
+        // 3. Backup preventivo, relido e comparado com o save antes de prosseguir
+        std::vector<std::string> files;
+        std::vector<std::string> emptyDirs;
+        if (!ZipUtil::listFilesRecursive(mount.root(), "", files, &emptyDirs)) {
+            return fail("Não foi possível ler o save atual, nada foi alterado.");
         }
-
-        // 2. Prepara backup preventivo
-        MKDIR_M("sdmc:/config/gdrive-sync/backups");
-        std::time_t now = Utils::TimeUtil::getNowUtc();
-        char tidHex[24];
-        std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(baseTitleId));
-        std::string bakPath = std::string("sdmc:/config/gdrive-sync/backups/") + tidHex +
-                              "_before_restore_" + std::to_string(static_cast<long long>(now)) + ".zip";
-        res.backupPath = bakPath;
-
-#ifdef __SWITCH__
-        // 3. Monta particao de save via RAII
-        Core::ScopedMountedSave saveMount(baseTitleId, uid);
-        if (!saveMount.isMounted()) {
-            char errBuf[160];
-            Result mrc = saveMount.getLastError();
-            if (mrc == 0x202) {
-                std::snprintf(errBuf, sizeof(errBuf), "Save não existe no Switch: abra o jogo 1x antes de restaurar (0x%X).", mrc);
-            } else {
-                std::snprintf(errBuf, sizeof(errBuf), "Falha ao montar save:/ (rc=0x%X). Feche o jogo se estiver aberto.", mrc);
+        const bool hadData = !files.empty() || !emptyDirs.empty();
+        if (hadData) {
+            Utils::AppPaths::ensure();
+            const std::string backup = preventiveBackupPath(key);
+            uint64_t backupBytes = 0;
+            uint64_t backupFiles = 0;
+            const uint64_t saveBytes = calculateDirectorySizeBytes(mount.root());
+            if (!ZipUtil::zipDirectory(mount.root(), backup, cancelToken, &err) ||
+                !ZipUtil::verifyZipIntegrity(backup, &backupBytes, &backupFiles, &err, cancelToken, true) ||
+                backupFiles != files.size() || backupBytes != saveBytes) {
+                std::remove(backup.c_str());
+                return fail("Não foi possível criar o backup preventivo, nada foi alterado. " + err);
             }
-            res.success = false;
-            res.errorMessage = errBuf;
-            Utils::Logger::logRestore(baseTitleId, res.errorMessage);
+            res.backupPath = backup;
+            Utils::Logger::logRestore(key.titleId, "Backup preventivo criado: " + backup);
+        }
+
+        // 4. Cabe no journal: um commit só, tudo ou nada. Senão: commits parciais, desfeitos pelo backup preventivo
+        bool partiallyCommitted = false;
+        ZipUtil::CommitPlan plan;
+        plan.maxBytes = commitBudget(props.journalBytes);
+        plan.commit = [&mount, &partiallyCommitted]() {
+            if (!mount.commit()) return false;
+            partiallyCommitted = true;
+            return true;
+        };
+        const bool atomic = info.journalBytes <= plan.maxBytes;
+        if (replaceContents(mount, zipPath, atomic ? nullptr : &plan, cancelToken, err)) {
+            res.success = true;
+            res.restoredFilesCount = static_cast<size_t>(info.files);
+            pruneLocalBackups(key, res.backupPath);
+            Utils::Logger::logRestore(key.titleId, "Restauração concluída. Arquivos gravados: " + std::to_string(info.files));
             return res;
         }
 
-        // 3.5 Preflight de espaço em sdmc:/ e save:/ ANTES de tocar em save:/
-        HorizonSpaceProvider spaceProvider;
-        std::string spaceErr;
-        if (!preflightRestoreSpaceCheck(localZipPath, "save:/", spaceProvider, spaceErr)) {
-            res.success = false;
-            res.errorMessage = spaceErr;
-            Utils::Logger::logRestore(baseTitleId, res.errorMessage);
-            return res;
+        // 5. Falhou ou foi cancelado: o que não teve commit é descartado pelo sistema
+        const std::string cause = "Restauração interrompida (" + err + "). ";
+        const bool remounted = mount.discardChanges();
+        if (!partiallyCommitted) {
+            pruneLocalBackups(key, res.backupPath);
+            return fail(cause + "O save original não foi alterado.");
         }
 
-        // 4. Cria backup preventivo dos dados atuais
-        std::vector<std::string> existingFiles;
-        ZipUtil::listFilesRecursive("save:/", "", existingFiles);
-        bool hadExistingData = !existingFiles.empty();
-
-        if (hadExistingData) {
-            if (!ZipUtil::zipDirectory("save:/", bakPath, cancelToken)) {
-                res.success = false;
-                res.errorMessage = "Falha ao criar backup preventivo. Operacao abortada por seguranca.";
-                Utils::Logger::logRestore(baseTitleId, res.errorMessage);
-                return res;
-            }
-            Utils::Logger::logRestore(baseTitleId, std::string("Backup preventivo criado: ") + bakPath);
+        Utils::Logger::logRestore(key.titleId, cause + "Desfazendo com o backup preventivo...");
+        std::string undoErr = "não foi possível reabrir o save";
+        const bool undone = remounted && (hadData ? replaceContents(mount, res.backupPath, &plan, nullptr, undoErr)
+                                                  : (ZipUtil::cleanDirectory(mount.root()) && mount.commit()));
+        if (undone) {
+            pruneLocalBackups(key, res.backupPath);
+            return fail(cause + "O save original foi recuperado.");
         }
 
-        // 5. Limpa a particao save:/ para receber os novos arquivos
-        ZipUtil::cleanDirectory("save:/");
-
-        // 6. Descompacta snapshot
-        bool unzipOk = ZipUtil::unzipToDirectory(localZipPath, "save:/", cancelToken);
-        std::vector<std::string> restoredFiles;
-        if (unzipOk) {
-            ZipUtil::listFilesRecursive("save:/", "", restoredFiles);
-        }
-        bool extractionValid = (unzipOk && !restoredFiles.empty());
-
-        // 7. Commit no Horizon OS
-        bool commitOk = false;
-        if (extractionValid) {
-            commitOk = saveMount.commit();
-        }
-
-        // 8. Rollback caso haja falha ou cancelamento
-        if (!extractionValid || !commitOk) {
-            std::string reason = !unzipOk ? "Falha na extracao do ZIP" :
-                                 (restoredFiles.empty() ? "ZIP sem arquivos validos" : "Falha no commit");
-
-            Utils::Logger::logRestore(baseTitleId, "ERRO NA RESTAURACAO (" + reason + "). Executando Rollback...");
-
-            if (hadExistingData) {
-                ZipUtil::cleanDirectory("save:/");
-                if (ZipUtil::unzipToDirectory(bakPath, "save:/")) {
-                    saveMount.commit();
-                    res.errorMessage = "Restauracao abortada (" + reason + "). Rollback concluido: save original mantido.";
-                } else {
-                    res.errorMessage = "Erro critico: falha ao extrair backup preventivo no rollback.";
-                }
-            } else {
-                res.errorMessage = "Falha na restauracao: " + reason;
-            }
-
-            res.success = false;
-            return res;
-        }
-
-        res.success = true;
-        res.restoredFilesCount = restoredFiles.size();
-        Utils::Logger::logRestore(baseTitleId, "Restauracao concluida com sucesso. Arquivos gravados: " + std::to_string(restoredFiles.size()));
-        return res;
-#else
-        (void)uid;
-        (void)cancelToken;
-        res.success = true;
-        res.restoredFilesCount = 1;
-        return res;
-#endif
-    }
-
-    TransactionalRestoreResult SaveManager::restoreSaveToDirectory(
-        u64 titleId,
-        std::string_view localZipPath,
-        std::string_view targetSaveDir,
-        std::string_view backupDir,
-        const ISpaceProvider* spaceProvider,
-        const std::atomic<bool>* cancelToken
-    ) {
-        Core::AutoSleepGuard sleepGuard;
-        TransactionalRestoreResult res;
-        u64 baseTitleId = ((titleId & 0x800ULL) != 0) ? (titleId & ~0x800ULL) : titleId;
-
-        struct stat st{};
-        std::string zipStr(localZipPath);
-        if (stat(zipStr.c_str(), &st) != 0 || st.st_size == 0) {
-            res.errorMessage = "Arquivo zip de restauracao vazio ou inexistente.";
-            return res;
-        }
-
-        u32 checkCrc = 0;
-        if (!ZipUtil::calculateFileCrc32(localZipPath, checkCrc)) {
-            res.errorMessage = "Arquivo zip corrompido (falha de checksum CRC32).";
-            return res;
-        }
-
-        HorizonSpaceProvider defaultProvider;
-        const ISpaceProvider& providerRef = spaceProvider ? *spaceProvider : defaultProvider;
-        std::string spaceErr;
-        if (!preflightRestoreSpaceCheck(localZipPath, targetSaveDir, providerRef, spaceErr)) {
-            res.errorMessage = spaceErr;
-            return res;
-        }
-
-        std::string bDir(backupDir);
-        if (!bDir.empty()) {
-            MKDIR_M(bDir.c_str());
-        }
-        std::time_t now = Utils::TimeUtil::getNowUtc();
-        char tidHex[24];
-        std::snprintf(tidHex, sizeof(tidHex), "%016llX", static_cast<unsigned long long>(baseTitleId));
-        std::string bakPath = bDir + "/" + tidHex +
-                              "_before_restore_" + std::to_string(static_cast<long long>(now)) + ".zip";
-        res.backupPath = bakPath;
-
-        std::vector<std::string> existingFiles;
-        ZipUtil::listFilesRecursive(targetSaveDir, "", existingFiles);
-        bool hadExistingData = !existingFiles.empty();
-        if (hadExistingData && !ZipUtil::zipDirectory(targetSaveDir, bakPath, cancelToken)) {
-            res.errorMessage = "Falha ao criar backup preventivo.";
-            return res;
-        }
-
-        ZipUtil::cleanDirectory(targetSaveDir);
-        bool unzipOk = ZipUtil::unzipToDirectory(localZipPath, targetSaveDir, cancelToken);
-        std::vector<std::string> restoredFiles;
-        if (unzipOk) {
-            ZipUtil::listFilesRecursive(targetSaveDir, "", restoredFiles);
-        }
-        if (!unzipOk || restoredFiles.empty()) {
-            if (hadExistingData) {
-                ZipUtil::cleanDirectory(targetSaveDir);
-                ZipUtil::unzipToDirectory(bakPath, targetSaveDir);
-            }
-            res.errorMessage = "Falha na extração do ZIP. Rollback preventivo executado.";
-            return res;
-        }
-
-        res.success = true;
-        res.restoredFilesCount = restoredFiles.size();
-        return res;
+        res.saveDamaged = true;
+        return fail(cause + "ATENÇÃO: não foi possível recuperar o save original (" + undoErr + ")." +
+                    (hadData ? " Ele está guardado em " + res.backupPath : std::string()));
     }
 
 } // namespace Storage

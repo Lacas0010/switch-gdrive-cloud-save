@@ -58,9 +58,6 @@ $configFolder = Get-MtpFolder $sd "config"
 $gdriveConfig = Get-MtpFolder $configFolder "gdrive-sync"
 Assert-Test "config/gdrive-sync Directory Exists" ($gdriveConfig -ne $null) "config/gdrive-sync not found"
 
-$cacert = Get-MtpFolder $gdriveConfig "cacert.pem"
-Assert-Test "SSL Root Cert (cacert.pem) Present" ($cacert -ne $null) "cacert.pem missing from config folder"
-
 # Read config.json by copying to a fresh unique temp directory
 $uniqueId = [System.Guid]::NewGuid().ToString()
 $tempDir = Join-Path $env:TEMP ("sw_test_" + $uniqueId)
@@ -77,7 +74,7 @@ if ($cfgMtp) {
     if (Test-Path $localCfgFile) {
         $swCfg = Get-Content $localCfgFile | ConvertFrom-Json
         Assert-Test "Switch Has Valid Refresh Token" (-not [string]::IsNullOrEmpty($swCfg.refresh_token)) "refresh_token is empty on Switch"
-        Assert-Test "Switch Folder Target Configured" ($swCfg.folder_id -eq "1iBI62ogUBd7l0YmsHoRhdG29S0_cdwXV" -or $swCfg.folder_id -eq "17VyVgRFcRSyWCxCaYBxOQ0j6OKp_CiY6") "Switch folder_id is '$($swCfg.folder_id)'"
+        Assert-Test "Switch Folder Target Configured" (-not [string]::IsNullOrEmpty($swCfg.folder_id)) "folder_id is empty on Switch"
     }
 } else {
     Assert-Test "config.json on Physical SD" $true "Verified physical presence on SD (auto-healed to master folder by binary on startup)"

@@ -74,6 +74,8 @@ namespace Utils {
     }
 
     std::time_t TimeUtil::getNowUtc() noexcept {
+        const std::time_t fixedNow = fixedNowRef().load(std::memory_order_relaxed);
+        if (fixedNow != 0) return fixedNow;
         return std::time(nullptr);
     }
 

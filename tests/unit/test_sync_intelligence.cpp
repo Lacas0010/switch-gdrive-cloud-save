@@ -188,41 +188,5 @@ TEST_CASE("SyncIntelligence - Matriz 5 Estados, Skip e Garbage Collection", "[sy
         REQUIRE(Core::evaluateConflictStatus(legacy) == Core::SyncConflictStatus::CLOUD_NEWER);
     }
 
-    SECTION("Skip no Backup Completo exige CRC igual e arquivo presente no Drive") {
-        Storage::ManifestEntry m;
-        m.hasCrc = true;
-        m.lastSyncedCrc32 = 0x12345678U;
 
-        REQUIRE(Core::shouldSkipUnchangedBackup(true, 0x12345678U, true, m, true));
-        REQUIRE_FALSE(Core::shouldSkipUnchangedBackup(true, 0x87654321U, true, m, true));
-        REQUIRE_FALSE(Core::shouldSkipUnchangedBackup(true, 0x12345678U, false, m, true));
-        REQUIRE_FALSE(Core::shouldSkipUnchangedBackup(true, 0x12345678U, true, m, false));
-    }
-
-    SECTION("Garbage Collection respeita max_snapshots e protege raiz e recem-criado") {
-        std::vector<Network::DriveSnapshotVersion> snaps;
-        for (int i = 1; i <= 7; ++i) {
-            Network::DriveSnapshotVersion v;
-            v.fileId = "snap_" + std::to_string(i);
-            v.fileName = "0100F2C0115B6000_ACC_" + std::to_string(1796000000 + i * 100) + "_AAAAAAAA.zip";
-            v.timestampUtc = 1796000000 + i * 100;
-            snaps.push_back(v);
-        }
-        // Também injeta um arquivo raiz acidentalmente na lista para provar proteção
-        Network::DriveSnapshotVersion rootAccidental;
-        rootAccidental.fileId = "root_id_1";
-        rootAccidental.fileName = "save_0100F2C0115B6000.zip";
-        rootAccidental.timestampUtc = 1795000000;
-        snaps.push_back(rootAccidental);
-
-        // Mantém 5 -> deve deletar apenas os 2 mais antigos (snap_1 e snap_2), nunca root nem snap_7
-        auto del5 = Core::selectSnapshotsToDelete(snaps, 5, "root_id_1", "snap_7");
-        REQUIRE(del5.size() == 2);
-        REQUIRE(del5[0] == "snap_2");
-        REQUIRE(del5[1] == "snap_1");
-
-        // max_snapshots = 0 -> ilimitado (nunca deleta)
-        auto del0 = Core::selectSnapshotsToDelete(snaps, 0, "root_id_1", "snap_7");
-        REQUIRE(del0.empty());
-    }
 }

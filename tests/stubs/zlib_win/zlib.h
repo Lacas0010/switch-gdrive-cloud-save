@@ -85,6 +85,8 @@ __declspec(dllimport) int __cdecl inflateInit2_(
 );
 __declspec(dllimport) int __cdecl inflate(z_streamp strm, int flush);
 __declspec(dllimport) int __cdecl inflateEnd(z_streamp strm);
+__declspec(dllimport) int __cdecl inflateReset(z_streamp strm);
+__declspec(dllimport) int __cdecl deflateReset(z_streamp strm);
 
 #define deflateInit2(strm, level, method, windowBits, memLevel, strategy) \
     deflateInit2_((strm), (level), (method), (windowBits), (memLevel), (strategy), \

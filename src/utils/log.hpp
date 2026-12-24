@@ -7,6 +7,8 @@ namespace Utils {
 
     class Logger {
     public:
+        static constexpr long kMaxLogBytes = 256L * 1024L;
+
         static void init();
         static void log(std::string_view tag, std::string_view message);
         static void logSync(uint64_t titleId, std::string_view message);

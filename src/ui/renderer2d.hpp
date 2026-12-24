@@ -306,7 +306,6 @@ namespace UI {
         u32 getHeight() const noexcept { return m_height; }
         bool isDocked() const noexcept { return m_isDocked; }
         float getScale() const noexcept { return static_cast<float>(m_height) / 720.0f; }
-        u64 getFrameCounter() const noexcept { return m_frameCounter; }
 
         int s(int px720) const noexcept {
             return static_cast<int>(std::lround(static_cast<float>(px720) * getScale()));
@@ -338,14 +337,12 @@ namespace UI {
             m_clipRadius = 0;
         }
 
-        void markStaticDirty() noexcept { m_staticDirty = true; }
         void setStaticCacheEnabled(bool enabled) noexcept {
             if (m_staticCacheEnabled != enabled) {
                 m_staticCacheEnabled = enabled;
                 m_staticDirty = true;
             }
         }
-        bool isStaticCacheEnabled() const noexcept { return m_staticCacheEnabled; }
         u64 getStaticCacheHits() const noexcept { return m_staticCacheHits; }
         u64 getStaticCacheMisses() const noexcept { return m_staticCacheMisses; }
         void resetStaticCacheStats() noexcept {

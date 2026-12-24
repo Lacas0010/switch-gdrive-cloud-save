@@ -1,7 +1,7 @@
 #pragma once
 #include "../common.hpp"
+#include "../utils/lru_cache.hpp"
 #include <string>
-#include <unordered_map>
 #include <memory>
 #include <vector>
 
@@ -30,7 +30,9 @@ namespace UI {
         void init();
         void cleanup();
 
-        // Obtém metadados e ícone com cache O(1) permanente
+        // Cada ícone ocupa 256 KB: só os últimos jogos vistos ficam na memória (até 8 MB)
+        static constexpr size_t kMaxCachedGames = 32;
+
         const GameMetadata& getGameMetadata(u64 titleId);
         std::string getTitleName(u64 titleId);
 
@@ -38,7 +40,7 @@ namespace UI {
         bool loadControlData(u64 titleId, GameMetadata& outMeta);
 
         bool m_initialized;
-        std::unordered_map<u64, GameMetadata> m_cache;
+        Utils::LruCache<u64, GameMetadata, kMaxCachedGames> m_cache;
         GameMetadata m_defaultMeta;
     };
 

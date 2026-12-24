@@ -1,4 +1,5 @@
 #include "space_guard.hpp"
+#include "save_fs.hpp"
 #include "zip_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -63,17 +64,7 @@ namespace Storage {
 
     bool HorizonSpaceProvider::getMountedSaveFreeSpace(uint64_t& outFreeBytes) const {
         outFreeBytes = 0;
-#ifdef __SWITCH__
-        FsFileSystem* fs = fsdevGetDeviceFileSystem("save");
-        if (!fs) return false;
-        s64 freeSpace = 0;
-        Result rc = fsFsGetFreeSpace(fs, "/", &freeSpace);
-        if (R_FAILED(rc)) return false;
-        outFreeBytes = static_cast<uint64_t>(std::max<s64>(0, freeSpace));
-        return true;
-#else
-        return getSdmcFreeSpace(outFreeBytes);
-#endif
+        return saveFileSystem().freeSpace(outFreeBytes);
     }
 
     SpaceBudgetResult evaluateRestoreSpaceBudget(const RestoreSpaceBudgetInput& input) {
@@ -132,9 +123,8 @@ namespace Storage {
     ) {
         outError.clear();
 
-        uint64_t requiredUncompressed = 0;
-        uint64_t fileCount = 0;
-        if (!ZipUtil::inspectZipUncompressedSize(zipPath, requiredUncompressed, fileCount) || fileCount == 0) {
+        ZipUtil::ZipInfo info;
+        if (!ZipUtil::inspectZip(zipPath, info) || info.files == 0) {
             outError = "Não foi possível inspecionar o diretório central do ZIP para checar espaço livre.";
             return false;
         }
@@ -163,7 +153,7 @@ namespace Storage {
         budget.saveFreeBytes = saveFree;
         budget.rollbackBackupBytes = currentSaveBytes;
         budget.tempZipBytes = zipFileBytes;
-        budget.requiredUncompressedBytes = requiredUncompressed;
+        budget.requiredUncompressedBytes = info.bytes;
         budget.currentReplaceableSaveBytes = currentSaveBytes;
         budget.sdmcSafetyMarginBytes = sdmcSafetyMarginBytes;
         budget.saveSafetyMarginBytes = saveSafetyMarginBytes;

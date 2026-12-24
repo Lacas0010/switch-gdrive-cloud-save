@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <set>
+#include <utility>
 
 namespace Core {
 
@@ -66,13 +68,13 @@ namespace Core {
                     res.decision = UploadGuardDecision::BLOCK_SIZE_DROP;
                     res.reason = "ALERTA: Queda brusca de tamanho (" + pctStr + "% menor: " + bytesRange +
                                  ", limite " + std::to_string(limitInt) +
-                                 "%). Upload bloqueado; use --force se intencional.";
+                                 "%). Envio bloqueado para proteger a nuvem.";
                     return res;
                 }
                 res.decision = UploadGuardDecision::ALLOW_UPLOAD;
                 res.sizeDropWarningForced = true;
                 res.reason = "Aviso: redução de tamanho de " + pctStr + "% (" + bytesRange +
-                             ") permitida por --force.";
+                             ") confirmada pelo usuário.";
                 return res;
             }
         }
@@ -122,64 +124,49 @@ namespace Core {
         return SyncConflictStatus::IN_SYNC;
     }
 
-    bool shouldSkipUnchangedBackup(
-        bool hasLocalCrc,
-        u32 localCrc,
-        bool hasManifestEntry,
-        const Storage::ManifestEntry& manifest,
-        bool remoteRootExists
-    ) noexcept {
-        if (!hasLocalCrc || !hasManifestEntry || !manifest.hasCrc || !remoteRootExists) {
-            return false;
-        }
-        return (localCrc == manifest.lastSyncedCrc32);
+    BulkRestoreDecision decideBulkRestore(const BulkRestoreInput& in) noexcept {
+        if (!in.localExists || in.localEmpty) return BulkRestoreDecision::RESTORE;
+        if (!in.hasLocalCrc) return BulkRestoreDecision::UNREADABLE;
+        if (in.hasRemoteCrc && in.localCrc == in.remoteCrc) return BulkRestoreDecision::IN_SYNC;
+        const bool localIsBackedUp = in.hasLastSyncedCrc && in.localCrc == in.lastSyncedCrc;
+        return (localIsBackedUp && in.hasRemoteCrc) ? BulkRestoreDecision::RESTORE : BulkRestoreDecision::KEEP_LOCAL;
     }
 
-    std::vector<std::string> selectSnapshotsToDelete(
-        const std::vector<Network::DriveSnapshotVersion>& snapshots,
-        int maxSnapshots,
-        std::string_view protectedRootFileId,
-        std::string_view newlyCreatedSnapshotId
+    std::vector<RestoreTarget> selectRestoreTargets(
+        const std::vector<Network::DriveFileInfo>& files,
+        const AccountUid& activeUid
     ) {
-        std::vector<std::string> toDelete;
-        if (maxSnapshots <= 0 || snapshots.size() <= static_cast<size_t>(maxSnapshots)) {
-            return toDelete;
+        const std::string activeOwner = Storage::formatUid(activeUid);
+        std::map<std::pair<u64, std::string>, const Network::DriveFileInfo*> newest;
+        std::set<u64> hasOwn;
+        for (const auto& f : files) {
+            if (f.titleId == 0U) continue;
+            if (f.owner == activeOwner) hasOwn.insert(f.titleId);
+            const Network::DriveFileInfo*& slot = newest[{f.titleId, f.owner}];
+            if (!slot || f.modifiedTime > slot->modifiedTime) slot = &f;
         }
 
-        std::vector<const Network::DriveSnapshotVersion*> ordered;
-        ordered.reserve(snapshots.size());
-        for (const auto& s : snapshots) {
-            if (s.fileId.empty()) continue;
-            if (!protectedRootFileId.empty() && s.fileId == protectedRootFileId) continue;
-            if (startsWithRootPrefix(s.fileName)) continue;
-            ordered.push_back(&s);
+        std::vector<RestoreTarget> out;
+        out.reserve(newest.size());
+        for (const auto& [id, file] : newest) {
+            RestoreTarget t;
+            t.key.titleId = id.first;
+            if (id.second == Storage::kDeviceOwner) {
+                t.key.kind = Storage::SaveKind::DEVICE;
+            } else {
+                t.key.uid = activeUid;
+                if (id.second != activeOwner) {
+                    if (hasOwn.count(id.first) != 0U) continue;
+                    t.source = id.second.empty() ? RestoreSource::LEGACY : RestoreSource::OTHER_PROFILE;
+                }
+            }
+            t.file = *file;
+            out.push_back(std::move(t));
         }
-
-        std::sort(ordered.begin(), ordered.end(), [&](const Network::DriveSnapshotVersion* a, const Network::DriveSnapshotVersion* b) {
-            bool aNew = (!newlyCreatedSnapshotId.empty() && a->fileId == newlyCreatedSnapshotId);
-            bool bNew = (!newlyCreatedSnapshotId.empty() && b->fileId == newlyCreatedSnapshotId);
-            if (aNew != bNew) return aNew; // Recém-criado sempre em primeiro
-            if (a->timestampUtc != b->timestampUtc) return a->timestampUtc > b->timestampUtc;
-            return a->fileId > b->fileId;
+        std::sort(out.begin(), out.end(), [](const RestoreTarget& a, const RestoreTarget& b) {
+            return a.file.modifiedTime > b.file.modifiedTime;
         });
-
-        size_t limit = static_cast<size_t>(maxSnapshots);
-        if (ordered.size() <= limit) {
-            return toDelete;
-        }
-
-        for (size_t i = limit; i < ordered.size(); ++i) {
-            const auto* snap = ordered[i];
-            if (!newlyCreatedSnapshotId.empty() && snap->fileId == newlyCreatedSnapshotId) {
-                continue;
-            }
-            if (!protectedRootFileId.empty() && snap->fileId == protectedRootFileId) {
-                continue;
-            }
-            toDelete.push_back(snap->fileId);
-        }
-
-        return toDelete;
+        return out;
     }
 
     std::string computeIsoWeekKey(std::time_t timestampUtc) {

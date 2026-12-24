@@ -48,13 +48,67 @@ namespace UI {
         m_display.cleanup();
     }
 
+    Core::SyncEngine& UIManager::beginOperation() noexcept {
+        // Nenhuma consulta de saves em segundo plano continua durante uma operação
+        m_screenRestore.cancelFetch();
+        m_forceUploadArmed = false;
+        return m_engine;
+    }
+
+    void UIManager::goToMain() {
+        m_screenMain.refreshSummary();
+        m_screenMain.resetFocusAnimation();
+        m_stateMachine.setScreen(Core::Screen::MAIN);
+    }
+
+    void UIManager::requestForcedUpload() {
+        const Core::OperationSummary summary = m_engine.getSummary();
+        if (summary.sizeDropBlocked.empty()) return;
+        if (!m_forceUploadArmed) {
+            m_forceUploadArmed = true;
+            return;
+        }
+        beginOperation().startBackup(summary.sizeDropBlocked, true);
+    }
+
+    void UIManager::onRestoreAction(RestoreTouchAction action) {
+        if (action == RestoreTouchAction::BACK) {
+            m_screenRestore.cancelFetch();
+            if (m_screenRestore.getMode() == RestoreMode::CLOUD) {
+                goToMain();
+            } else if (m_versionsFromCloud) {
+                m_screenRestore.showCloud(m_screenRestore.getVersionsTitleId());
+            } else {
+                m_stateMachine.setScreen(Core::Screen::GAME_SELECT);
+            }
+        } else if (action == RestoreTouchAction::OPEN_VERSIONS && m_screenRestore.hasSelectedCandidate()) {
+            const RestoreCandidate cand = m_screenRestore.getSelectedCandidate();
+            m_versionsFromCloud = true;
+            m_screenRestore.showVersions(cand.key, cand.driveFile.owner.empty() ? Storage::ownerTag(cand.key) : cand.driveFile.owner);
+        } else if (action == RestoreTouchAction::REFRESH) {
+            m_screenRestore.refreshAsync();
+        } else if (action == RestoreTouchAction::RESTORE_ALL) {
+            beginOperation().startFullRestore();
+        } else if (action == RestoreTouchAction::RESTORE_SELECTED && m_screenRestore.hasSelectedCandidate()) {
+            const RestoreCandidate cand = m_screenRestore.getSelectedCandidate();
+            if (!cand.localPath.empty()) beginOperation().startLocalRestore(cand.key, cand.localPath);
+            else beginOperation().startSingleRestore(cand.key, cand.driveFile, m_screenRestore.getMode() == RestoreMode::VERSIONS);
+        }
+    }
+
+    void UIManager::openSelectedGameVersions() {
+        const Storage::SaveKey key = m_screenSelect.getSelectedKey();
+        if (key.titleId == 0U) return;
+        m_versionsFromCloud = false;
+        m_screenRestore.showVersions(key, Storage::ownerTag(key));
+        m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
+    }
+
     void UIManager::activateMainCard(int sel) {
         if (sel == 0) {
-            m_engine.startFullBackup();
+            beginOperation().startFullBackup();
         } else if (sel == 1) {
-            m_screenRestore.setPreferredTitleId(0);
-            m_screenRestore.resetFocusAnimation();
-            m_screenRestore.refreshAsync();
+            m_screenRestore.showCloud();
             m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
         } else if (sel == 2) {
             m_screenSelect.refreshGames();
@@ -67,7 +121,7 @@ namespace UI {
 
     void UIManager::activateSettingsOption(int option) {
         if (option == 0) {
-            m_engine.startTestConnection();
+            beginOperation().startTestConnection();
         } else if (option == 1) {
             m_oauth.startDeviceAuth();
             m_stateMachine.setScreen(Core::Screen::OAUTH_MODAL);
@@ -107,61 +161,19 @@ namespace UI {
             m_screenSelect.handleInput(kDown);
 #ifdef __SWITCH__
             if (kDown & HidNpadButton_B) {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
+                goToMain();
             } else if (kDown & HidNpadButton_A) {
                 u64 tid = m_screenSelect.getSelectedTitleId();
                 if (tid != 0) {
                     m_screenSelect.triggerPressFlash();
-                    m_engine.startSingleBackup(tid, m_textures.getTitleName(tid));
+                    beginOperation().startBackup({m_screenSelect.getSelectedKey()});
                 }
             } else if (kDown & HidNpadButton_X) {
-                u64 tid = m_screenSelect.getSelectedTitleId();
-                m_screenRestore.setPreferredTitleId(tid);
-                m_screenRestore.resetFocusAnimation();
-                m_screenRestore.refreshAsync();
-                m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
+                openSelectedGameVersions();
             }
 #endif
         } else if (curScreen == Core::Screen::RESTORE_SELECT) {
-            m_screenRestore.handleInput(kDown);
-#ifdef __SWITCH__
-            if (m_screenRestore.isConflictConfirmOpen()) {
-                if (kDown & HidNpadButton_B) {
-                    m_screenRestore.closeConflictConfirm();
-                } else if (kDown & HidNpadButton_A) {
-                    int focus = m_screenRestore.getConflictConfirmFocus();
-                    m_screenRestore.closeConflictConfirm();
-                    if (focus == 1 && !m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
-                        m_screenRestore.triggerPressFlash();
-                        auto cand = m_screenRestore.getSelectedCandidate();
-                        m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
-                    }
-                }
-                return;
-            }
-
-            if (kDown & HidNpadButton_B) {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
-            } else if (kDown & HidNpadButton_A) {
-                if (!m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
-                    auto cand = m_screenRestore.getSelectedCandidate();
-                    if (cand.conflictStatus == Core::SyncConflictStatus::DIVERGENT_CONFLICT) {
-                        m_screenRestore.openConflictConfirm();
-                    } else {
-                        m_screenRestore.triggerPressFlash();
-                        m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
-                    }
-                }
-            } else if (kDown & HidNpadButton_Y) {
-                m_engine.startFullRestore();
-            } else if (kDown & HidNpadButton_X) {
-                m_screenRestore.refreshAsync();
-            }
-#endif
+            onRestoreAction(m_screenRestore.handleInput(kDown));
         } else if (curScreen == Core::Screen::SETTINGS) {
 #ifdef __SWITCH__
             if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
@@ -169,9 +181,7 @@ namespace UI {
             } else if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
                 m_settingsOption = (m_settingsOption + 2) % 3;
             } else if ((kDown & HidNpadButton_B) || (kDown & HidNpadButton_Minus)) {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
+                goToMain();
             } else if (kDown & HidNpadButton_A) {
                 m_settingsPressFlash.trigger(m_settingsOption);
                 activateSettingsOption(m_settingsOption);
@@ -200,10 +210,10 @@ namespace UI {
                     m_engine.requestCancel();
                 }
             } else {
-                if ((kDown & HidNpadButton_A) || (kDown & HidNpadButton_B)) {
-                    m_screenMain.refreshSummary();
-                    m_screenMain.resetFocusAnimation();
-                    m_stateMachine.setScreen(Core::Screen::MAIN);
+                if (kDown & HidNpadButton_X) {
+                    requestForcedUpload();
+                } else if ((kDown & HidNpadButton_A) || (kDown & HidNpadButton_B)) {
+                    goToMain();
                 }
             }
 #endif
@@ -278,44 +288,22 @@ namespace UI {
         } else if (curScreen == Core::Screen::GAME_SELECT) {
             auto act = m_screenSelect.handleTouch(touch);
             if (act == SelectTouchAction::BACK) {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
+                goToMain();
             } else if (act == SelectTouchAction::OPEN_HISTORY) {
-                u64 tid = m_screenSelect.getSelectedTitleId();
-                m_screenRestore.setPreferredTitleId(tid);
-                m_screenRestore.resetFocusAnimation();
-                m_screenRestore.refreshAsync();
-                m_stateMachine.setScreen(Core::Screen::RESTORE_SELECT);
+                openSelectedGameVersions();
             } else if (act == SelectTouchAction::SYNC_SELECTED) {
                 u64 tid = m_screenSelect.getSelectedTitleId();
                 if (tid != 0) {
-                    m_engine.startSingleBackup(tid, m_textures.getTitleName(tid));
+                    beginOperation().startBackup({m_screenSelect.getSelectedKey()});
                 }
             }
         } else if (curScreen == Core::Screen::RESTORE_SELECT) {
-            auto act = m_screenRestore.handleTouch(touch);
-            if (act == RestoreTouchAction::BACK) {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
-            } else if (act == RestoreTouchAction::REFRESH) {
-                m_screenRestore.refreshAsync();
-            } else if (act == RestoreTouchAction::RESTORE_ALL) {
-                m_engine.startFullRestore();
-            } else if (act == RestoreTouchAction::RESTORE_SELECTED) {
-                if (!m_screenRestore.isLoading() && m_screenRestore.hasSelectedCandidate()) {
-                    auto cand = m_screenRestore.getSelectedCandidate();
-                    m_engine.startSingleRestore(cand.driveFile, m_textures.getTitleName(cand.driveFile.titleId));
-                }
-            }
+            onRestoreAction(m_screenRestore.handleTouch(touch));
         } else if (curScreen == Core::Screen::SETTINGS) {
             for (size_t i = 0; i < m_settingsFooterHitCount; ++i) {
                 if (m_settingsFooterHits[i].bounds.contains(touch.x, touch.y)) {
                     if (m_settingsFooterHits[i].actionId == 0) {
-                        m_screenMain.refreshSummary();
-                        m_screenMain.resetFocusAnimation();
-                        m_stateMachine.setScreen(Core::Screen::MAIN);
+                        goToMain();
                     } else if (m_settingsFooterHits[i].actionId == 1) {
                         m_settingsPressFlash.trigger(m_settingsOption);
                         activateSettingsOption(m_settingsOption);
@@ -376,10 +364,11 @@ namespace UI {
                 if (touch.y >= modalY + modalH - m_display.s(56)) {
                     m_engine.requestCancel();
                 }
+            } else if (touch.y >= modalY + modalH - m_display.s(56) && touch.y < modalY + modalH && touch.x < dispW / 2 &&
+                       !m_engine.getSummary().sizeDropBlocked.empty()) {
+                requestForcedUpload();
             } else {
-                m_screenMain.refreshSummary();
-                m_screenMain.resetFocusAnimation();
-                m_stateMachine.setScreen(Core::Screen::MAIN);
+                goToMain();
             }
         } else if (curScreen == Core::Screen::UPDATE_MODAL) {
             int modalW = m_display.s(760);
@@ -432,6 +421,7 @@ namespace UI {
         m_engine.poll();
         m_screenRestore.poll();
         m_updater.poll();
+        m_oauth.poll();
 
         auto upd = m_updater.getProgress();
         if (upd.state == Network::UpdateState::READY_TO_RELOAD) {
@@ -454,8 +444,7 @@ namespace UI {
         }
 
         if (curScreen == Core::Screen::OAUTH_MODAL) {
-            auto status = m_oauth.pollAuthStatus();
-            if (status == Network::OAuthState::AUTHORIZED) {
+            if (m_oauth.getStatus().state == Network::OAuthState::AUTHORIZED) {
                 m_screenMain.refreshSummary();
                 m_stateMachine.setScreen(Core::Screen::MAIN);
             }
@@ -670,10 +659,11 @@ namespace UI {
             return startX - m_display.s(24);
         };
 
-        if (m_oauth.getState() == Network::OAuthState::FAILED) {
+        const Network::OAuthStatus oauth = m_oauth.getStatus();
+        if (oauth.state == Network::OAuthState::FAILED) {
             m_display.drawText(modalX + padX, modalY + m_display.s(88), "Não foi possível iniciar o pareamento OAuth 2.0:", m_display.s(17), Colors::ERROR);
 
-            std::string errMsg = m_oauth.getErrorMessage();
+            std::string errMsg = oauth.errorMessage;
             if (errMsg.empty()) errMsg = "Erro desconhecido ao contatar oauth2.googleapis.com";
             int boxY = modalY + m_display.s(124);
             int boxH = m_display.s(74);
@@ -693,7 +683,7 @@ namespace UI {
         }
 
         m_display.drawText(modalX + padX, modalY + m_display.s(88), "1. No celular ou computador, acesse o endereço abaixo:", m_display.s(16), Colors::TEXT_SECONDARY);
-        m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(116), m_oauth.getVerificationUrl(), m_display.s(20), innerW, Colors::CYAN_BASE);
+        m_display.drawTextTruncated(modalX + padX, modalY + m_display.s(116), oauth.verificationUrl.empty() ? "Consultando o Google..." : oauth.verificationUrl, m_display.s(20), innerW, Colors::CYAN_BASE);
 
         m_display.drawText(modalX + padX, modalY + m_display.s(160), "2. Digite o código de ativação exibido abaixo:", m_display.s(16), Colors::TEXT_SECONDARY);
 
@@ -702,7 +692,7 @@ namespace UI {
         m_display.drawRoundedRect(modalX + padX, codeBoxY, innerW, codeBoxH, m_display.s(10), Colors::PANEL_BG);
         m_display.drawRoundedRectOutline(modalX + padX, codeBoxY, innerW, codeBoxH, m_display.s(10), m_display.sMin1(1), Colors::DIVIDER);
 
-        std::string code = m_oauth.getUserCode();
+        std::string code = oauth.userCode;
         if (code.empty()) code = "GERANDO...";
         int codeH = m_display.s(32);
         int codeW = m_display.getFont().measureTextWidth(code, codeH);
@@ -760,15 +750,19 @@ namespace UI {
             drawModalFooterBtn("B", "Cancelar Operação", Colors::TEXT_PRIMARY);
         } else {
             auto summary = m_engine.getSummary();
-            std::string title = summary.success ? "Operação Concluída com Sucesso!" : "Operação Concluída com Avisos";
-            u32 titleColor = summary.success ? Colors::SUCCESS_TEXT : Colors::WARNING;
-            u32 badgeColor = summary.success ? Colors::SUCCESS_ICON : Colors::WARNING;
+            const bool clean = summary.success && summary.keptCount == 0;
+            const std::string_view title = summary.cancelled      ? "Operação Cancelada"
+                                         : summary.failCount > 0  ? "Operação Concluída com Falhas"
+                                         : clean                  ? "Operação Concluída com Sucesso!"
+                                                                  : "Operação Concluída com Avisos";
+            u32 titleColor = clean ? Colors::SUCCESS_TEXT : Colors::WARNING;
+            u32 badgeColor = clean ? Colors::SUCCESS_ICON : Colors::WARNING;
 
             int badgeR = m_display.s(16);
             int badgeCx = modalX + padX + badgeR;
             int badgeCy = modalY + m_display.s(32);
             m_display.drawAACircle(static_cast<float>(badgeCx), static_cast<float>(badgeCy), static_cast<float>(badgeR), withAlpha(badgeColor, 42));
-            if (summary.success) {
+            if (clean) {
                 Icons::drawCheckCircle(m_display, badgeCx, badgeCy, m_display.s(20), Colors::SUCCESS_TEXT);
             } else {
                 Icons::drawWarningTriangle(m_display, badgeCx, badgeCy, m_display.s(20), Colors::WARNING);
@@ -798,15 +792,22 @@ namespace UI {
                 statY += m_display.s(26);
             }
 
+            if (summary.keptCount > 0) {
+                std::snprintf(sBuf, sizeof(sBuf), "Save do console preservado: %d", summary.keptCount);
+                Icons::drawShieldCheck(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::WARNING);
+                m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, Colors::WARNING);
+                statY += m_display.s(26);
+            }
+
             std::snprintf(sBuf, sizeof(sBuf), "Falhas ou erros: %d", summary.failCount);
             u32 failCol = (summary.failCount == 0) ? Colors::TEXT_SECONDARY : Colors::ERROR;
             Icons::drawWarningTriangle(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, (summary.failCount == 0) ? Colors::TEXT_MUTED : Colors::ERROR);
             m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, sBuf, m_display.s(16), innerW - stTextOffset, failCol);
             statY += m_display.s(26);
 
-            if (!summary.logMessages.empty()) {
+            if (!summary.headline.empty()) {
                 Icons::drawFolder(m_display, modalX + padX + stIcoSz / 2, statY + m_display.s(9), stIcoSz, Colors::ACTION_CLOUD);
-                m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, summary.logMessages.back(), m_display.s(15), innerW - stTextOffset, Colors::ACTION_CLOUD);
+                m_display.drawTextTruncated(modalX + padX + stTextOffset, statY, summary.headline, m_display.s(15), innerW - stTextOffset, Colors::ACTION_CLOUD);
             }
 
             int techBoxY = std::max(statY + m_display.s(42), footerLineY - m_display.s(76));
@@ -817,19 +818,29 @@ namespace UI {
             int shieldSz = m_display.s(18);
             int shieldCx = modalX + padX + m_display.s(24);
             int shieldCy = techBoxY + techBoxH / 2;
-            Icons::drawShieldCheck(m_display, shieldCx, shieldCy, shieldSz, Colors::SUCCESS_TEXT);
+            const bool canForce = !summary.sizeDropBlocked.empty();
+            if (canForce) Icons::drawWarningTriangle(m_display, shieldCx, shieldCy, shieldSz, Colors::WARNING);
+            else Icons::drawFolder(m_display, shieldCx, shieldCy, shieldSz, Colors::TEXT_MUTED);
             int techTxtX = shieldCx + shieldSz / 2 + m_display.s(12);
             m_display.drawTextTruncated(
                 techTxtX,
                 techBoxY + m_display.s(19),
-                "Integridade verificada via Checksum CRC32, trava RTC e backup preventivo em SDMC.",
+                !canForce           ? "Detalhes em sdmc:/config/gdrive-sync/ (sync.log e restore.log)."
+                : m_forceUploadArmed ? "A versão da nuvem será trocada por uma bem menor. Pressione X de novo para confirmar."
+                                     : "O save encolheu demais e não foi enviado. Se isso é esperado, use Enviar mesmo assim.",
                 m_display.s(14),
                 (modalX + padX + innerW - m_display.s(16)) - techTxtX,
-                Colors::TEXT_MUTED
+                canForce ? Colors::WARNING : Colors::TEXT_MUTED
             );
 
             m_display.drawRect(modalX + padX, footerLineY, innerW, m_display.sMin1(1), Colors::DIVIDER);
             drawModalFooterBtn("A", "Continuar", Colors::TEXT_PRIMARY);
+            if (canForce) {
+                const int glyphW = std::max(glyphR * 2, m_display.getFont().measureTextWidth("X", std::max(10, (glyphR * 12) / 10)) + glyphR);
+                m_display.drawButtonGlyph(modalX + padX, footerCenterY, "X", glyphR);
+                m_display.drawText(modalX + padX + glyphW + m_display.s(8), footerCenterY - promptH / 2 - m_display.sMin1(1),
+                                   m_forceUploadArmed ? "Confirmar Envio" : "Enviar mesmo assim", promptH, Colors::WARNING);
+            }
         }
     }
 
@@ -1288,10 +1299,11 @@ namespace UI {
         }
 
         if (curScreen == Core::Screen::OAUTH_MODAL) {
-            h = fnv1aMix(h, static_cast<uint64_t>(m_oauth.getState()));
-            h = fnv1aMixStr(h, m_oauth.getErrorMessage());
-            h = fnv1aMixStr(h, m_oauth.getVerificationUrl());
-            h = fnv1aMixStr(h, m_oauth.getUserCode());
+            const Network::OAuthStatus oauth = m_oauth.getStatus();
+            h = fnv1aMix(h, static_cast<uint64_t>(oauth.state));
+            h = fnv1aMixStr(h, oauth.errorMessage);
+            h = fnv1aMixStr(h, oauth.verificationUrl);
+            h = fnv1aMixStr(h, oauth.userCode);
         } else if (curScreen == Core::Screen::OPERATION_PROGRESS) {
             bool running = m_engine.isRunning();
             h = fnv1aMix(h, running ? 1ULL : 0ULL);
@@ -1300,13 +1312,13 @@ namespace UI {
                 h = fnv1aMixStr(h, m_engine.getStatusDetail());
             } else {
                 auto summary = m_engine.getSummary();
-                h = fnv1aMix(h, summary.success ? 1ULL : 0ULL);
+                h = fnv1aMix(h, (summary.success ? 1ULL : 0ULL) | (summary.cancelled ? 2ULL : 0ULL) | (m_forceUploadArmed ? 4ULL : 0ULL));
+                h = fnv1aMix(h, static_cast<uint64_t>(summary.keptCount));
+                h = fnv1aMix(h, static_cast<uint64_t>(summary.sizeDropBlocked.size()));
                 h = fnv1aMix(h, static_cast<uint64_t>(summary.successCount));
                 h = fnv1aMix(h, static_cast<uint64_t>(summary.skippedCount));
                 h = fnv1aMix(h, static_cast<uint64_t>(summary.failCount));
-                if (!summary.logMessages.empty()) {
-                    h = fnv1aMixStr(h, summary.logMessages.back());
-                }
+                h = fnv1aMixStr(h, summary.headline);
             }
         } else if (curScreen == Core::Screen::UPDATE_MODAL) {
             auto upd = m_updater.getProgress();

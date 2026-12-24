@@ -5,9 +5,7 @@
   "access_token": "",
   "folder_id": "",
   "folder_name": "Switch Saves",
-  "sync_mode": "all",
   "max_snapshots": 5,
   "max_weekly_snapshots": 8,
-  "max_size_drop_percent": 30,
-  "tracked_titles": []
+  "max_size_drop_percent": 30
 }

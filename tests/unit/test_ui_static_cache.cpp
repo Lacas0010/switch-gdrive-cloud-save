@@ -1,4 +1,6 @@
+#include "app_fixture.hpp"
 #include "catch.hpp"
+#include "utils/time_util.hpp"
 #include "../../src/common.hpp"
 #include "../../src/core/state_machine.hpp"
 #include "../../src/core/sync_engine.hpp"
@@ -22,54 +24,19 @@
 #include <unordered_map>
 #include <vector>
 
+using namespace TestFs;
+
 namespace {
 
-    struct StubEnvState {
-        std::unordered_map<const Network::DriveClient*, bool> driveConfigured;
-        std::unordered_map<const Network::DriveClient*, std::vector<Network::DriveFileInfo>> driveSaves;
-        std::unordered_map<const Storage::SaveManager*, std::vector<Storage::GameSaveInfo>> localSaves;
-        std::unordered_map<const Network::Updater*, Network::UpdateProgress> updaterStates;
-        std::unordered_map<const Core::SyncEngine*, int> engineSteps;
-    };
-
-    StubEnvState& stubEnv() {
-        static StubEnvState s;
+    std::unordered_map<const Network::Updater*, Network::UpdateProgress>& updaterStates() {
+        static std::unordered_map<const Network::Updater*, Network::UpdateProgress> s;
         return s;
     }
 
-    std::vector<Storage::GameSaveInfo> makeDefaultLocalSaves() {
-        AccountUid uid{};
-        uid.uid[0] = 0x1122334455667788ULL;
-        uid.uid[1] = 0x99AABBCCDDEEFF00ULL;
-        const std::time_t baseTs = 1760000000;
-        return {
-            {0x0100F2C0115B6000ULL, uid, "1122334455667788", baseTs + 3600, 12U * 1024U * 1024U, 0x11223344U, false},
-            {0x01007EF00011E000ULL, uid, "1122334455667788", baseTs + 1800, 8U * 1024U * 1024U, 0x22334455U, false},
-            {0x0100000000010000ULL, uid, "1122334455667788", baseTs + 1200, 4U * 1024U * 1024U, 0x33445566U, false},
-            {0x01006A800016E000ULL, uid, "1122334455667788", baseTs + 900, 6U * 1024U * 1024U, 0x44556677U, false},
-            {0x0100E95004038000ULL, uid, "1122334455667788", baseTs + 600, 2U * 1024U * 1024U, 0x55667788U, false},
-            {0x0100A3D008C5C000ULL, uid, "1122334455667788", baseTs + 300, 1536U * 1024U, 0x66778899U, false},
-            {0x010028600EBDA000ULL, uid, "1122334455667788", baseTs + 100, 512U * 1024U, 0x778899AAU, false},
-        };
-    }
-
-    std::vector<Network::DriveFileInfo> makeDefaultDriveSaves() {
-        const std::time_t baseTs = 1760000000;
-        return {
-            // CRC divergente com timestamp diferente
-            {"drv-1", "save_0100F2C0115B6000_1122334455667788.zip", baseTs + 7200, 12U * 1024U * 1024U, 0x0100F2C0115B6000ULL, 0x99990001U, true, "", false, 14U * 1024U * 1024U, "Switch-OLED"},
-            // Nuvem mais recente com outro CRC
-            {"drv-2", "save_01007EF00011E000_1122334455667788.zip", baseTs + 5400, 8U * 1024U * 1024U, 0x01007EF00011E000ULL, 0x88880002U, true, "", false, 10U * 1024U * 1024U, "Switch-OLED"},
-            // Sincronizado (mesmo CRC e ts próximo)
-            {"drv-3", "save_0100000000010000_1122334455667788.zip", baseTs + 1200, 4U * 1024U * 1024U, 0x0100000000010000ULL, 0x33445566U, true, "", false, 5U * 1024U * 1024U, "Switch-Lite"},
-            // Local mais recente
-            {"drv-4", "save_01006A800016E000_1122334455667788.zip", baseTs + 300, 6U * 1024U * 1024U, 0x01006A800016E000ULL, 0x77770004U, true, "", false, 7U * 1024U * 1024U, "Switch-OLED"},
-            // Novo no console (não está em localSaves)
-            {"drv-5", "save_01009B90006DC000_1122334455667788.zip", baseTs + 9000, 3U * 1024U * 1024U, 0x01009B90006DC000ULL, 0x66660005U, true, "", false, 4U * 1024U * 1024U, "Switch-2"},
-            // Extra para acionar barra de rolagem (6 itens > kMaxVisible=5)
-            {"drv-6", "save_0100E95004038000_1122334455667788.zip", baseTs + 600, 2U * 1024U * 1024U, 0x0100E95004038000ULL, 0x55667788U, true, "", false, 3U * 1024U * 1024U, "Switch-OLED"},
-        };
-    }
+    constexpr u64 kLocalGames[] = {
+        0x0100F2C0115B6000ULL, 0x01007EF00011E000ULL, 0x0100000000010000ULL, 0x01006A800016E000ULL,
+        0x0100E95004038000ULL, 0x0100A3D008C5C000ULL, 0x010028600EBDA000ULL
+    };
 
     size_t countDivergentPixels(const std::vector<u32>& a, const std::vector<u32>& b) {
         if (a.size() != b.size()) return std::max(a.size(), b.size());
@@ -83,143 +50,20 @@ namespace {
 } // namespace
 
 // ============================================================================
-// Implementações determinísticas em ambiente de teste (zero mocks em src/)
+// Só o atualizador e as capas são substituídos; todo o resto é o código do app
 // ============================================================================
 namespace Network {
-
-    DriveClient::DriveClient()
-        : m_folderName("Switch Saves"),
-          m_folderId("folder-root"),
-          m_clientId("1234567890-abcdef.apps.googleusercontent.com"),
-          m_accessToken("ya29.test-access-token"),
-          m_refreshToken("1//test-refresh-token"),
-          m_maxSnapshots(5) {
-        stubEnv().driveConfigured[this] = true;
-        stubEnv().driveSaves[this] = makeDefaultDriveSaves();
-    }
-
-    DriveClient::~DriveClient() {
-        stubEnv().driveConfigured.erase(this);
-        stubEnv().driveSaves.erase(this);
-    }
-
-    bool DriveClient::loadConfig() { return true; }
-    bool DriveClient::saveConfig() { return true; }
-
-    bool DriveClient::isConfigured() const noexcept {
-        auto it = stubEnv().driveConfigured.find(this);
-        return (it != stubEnv().driveConfigured.end()) ? it->second : false;
-    }
-
-    bool DriveClient::testConnection(std::string* outError) {
-        if (outError) outError->clear();
-        return true;
-    }
-
-    void DriveClient::invalidateSessionCaches() noexcept {
-        m_tokenExpiresAt.store(0, std::memory_order_relaxed);
-        m_rootFolderVerified = false;
-        m_folderCache.clear();
-    }
-
-    bool DriveClient::refreshAccessToken(std::string* outError, const std::atomic<bool>*, bool) {
-        if (outError) outError->clear();
-        return true;
-    }
-
-    std::string DriveClient::ensureFolderExists(std::string_view, const std::atomic<bool>*) {
-        return m_folderId;
-    }
-
-    std::string DriveClient::ensureSubFolderExists(std::string_view, std::string_view, const std::atomic<bool>*) {
-        return m_folderId;
-    }
-
-    bool DriveClient::uploadSaveLockstep(
-        u64, std::string_view, std::string_view, u32, std::time_t,
-        const std::atomic<bool>*, ProgressCallback, std::string* outError,
-        uint64_t, std::string*, std::string*, std::string_view
-    ) {
-        if (outError) outError->clear();
-        return true;
-    }
-
-    bool DriveClient::deleteFile(std::string_view, const std::atomic<bool>*) { return true; }
-    bool DriveClient::trashFile(std::string_view, const std::atomic<bool>*) { return true; }
-
-    bool DriveClient::downloadFile(
-        std::string_view, std::string_view, const std::atomic<bool>*,
-        ProgressCallback, std::string* outError
-    ) {
-        if (outError) outError->clear();
-        return true;
-    }
-
-    std::vector<DriveFileInfo> DriveClient::listDriveSaves(std::string* outError, const std::atomic<bool>*) {
-        if (outError) outError->clear();
-        auto it = stubEnv().driveSaves.find(this);
-        if (it != stubEnv().driveSaves.end()) return it->second;
-        return {};
-    }
-
-    std::vector<DriveSnapshotVersion> DriveClient::listGameVersions(
-        u64, std::string_view, std::string* outError, const std::atomic<bool>*
-    ) {
-        if (outError) outError->clear();
-        return {};
-    }
-
-    std::string DriveClient::findFileInFolder(std::string_view, std::string_view, const std::atomic<bool>*) {
-        return "";
-    }
-
-    std::string DriveClient::httpGet(std::string_view, std::string_view, const std::atomic<bool>*) { return ""; }
-    std::string DriveClient::httpPost(std::string_view, std::string_view, std::string_view, const std::atomic<bool>*) { return ""; }
-    std::string DriveClient::httpPatch(std::string_view, std::string_view, std::string_view, const std::atomic<bool>*) { return ""; }
-    bool DriveClient::httpDelete(std::string_view, std::string_view, const std::atomic<bool>*) { return true; }
-    std::string DriveClient::extractJsonString(std::string_view, std::string_view) { return ""; }
-    std::string DriveClient::extractNextPageToken(std::string_view) { return ""; }
-    std::vector<DriveFileInfo> DriveClient::parseDriveFilesListResponse(std::string_view) { return {}; }
-    std::string DriveClient::urlEncode(std::string_view v) { return std::string(v); }
-    CURL* DriveClient::acquireReusableEasyHandle() { return nullptr; }
-    CURLcode DriveClient::executeCurlRequest(CURL*, std::string*, const std::atomic<bool>*) { return static_cast<CURLcode>(0); }
-
-    OAuthManager::OAuthManager(DriveClient& client)
-        : m_client(client),
-          m_state(OAuthState::UNAUTHENTICATED),
-          m_pollIntervalSec(5),
-          m_lastPollTime(0) {}
-
-    OAuthManager::~OAuthManager() = default;
-
-    bool OAuthManager::startDeviceAuth(std::string* outError) {
-        if (outError) outError->clear();
-        m_state = OAuthState::AWAITING_USER_CODE;
-        m_verificationUrl = "https://www.google.com/device";
-        m_userCode = "ABCD-WXYZ";
-        m_errorMessage.clear();
-        return true;
-    }
-
-    OAuthState OAuthManager::pollAuthStatus() {
-        return m_state;
-    }
-
-    void OAuthManager::cancelAuth() {
-        m_state = OAuthState::UNAUTHENTICATED;
-        m_userCode.clear();
-    }
 
     Updater::Updater(std::string targetNroPath, std::string currentVersion)
         : m_targetNroPath(std::move(targetNroPath)),
           m_currentVersion(std::move(currentVersion)),
           m_isBusy(false),
           m_cancelRequested(false) {
-        stubEnv().updaterStates[this] = UpdateProgress{};
+        updaterStates()[this] = UpdateProgress{};
     }
 
     Updater::~Updater() {
-        stubEnv().updaterStates.erase(this);
+        updaterStates().erase(this);
     }
 
     bool Updater::startCheckAsync(bool) { return true; }
@@ -228,8 +72,8 @@ namespace Network {
     void Updater::poll() {}
 
     UpdateProgress Updater::getProgress() const {
-        auto it = stubEnv().updaterStates.find(this);
-        if (it != stubEnv().updaterStates.end()) return it->second;
+        auto it = updaterStates().find(this);
+        if (it != updaterStates().end()) return it->second;
         return UpdateProgress{};
     }
 
@@ -246,149 +90,6 @@ namespace Network {
     }
 
 } // namespace Network
-
-namespace Storage {
-
-    SaveManager::SaveManager() {
-        stubEnv().localSaves[this] = makeDefaultLocalSaves();
-    }
-
-    SaveManager::~SaveManager() {
-        stubEnv().localSaves.erase(this);
-    }
-
-    bool SaveManager::getActiveAccount(AccountUid& outUid) {
-        outUid.uid[0] = 0x1122334455667788ULL;
-        outUid.uid[1] = 0x99AABBCCDDEEFF00ULL;
-        return true;
-    }
-
-    std::vector<GameSaveInfo> SaveManager::listAvailableSaves(const AccountUid&) {
-        auto it = stubEnv().localSaves.find(this);
-        if (it != stubEnv().localSaves.end()) return it->second;
-        return {};
-    }
-
-    bool SaveManager::getLocalSaveStats(u64 titleId, const AccountUid&, size_t& outBytes, std::time_t& outLastModified) {
-        auto it = stubEnv().localSaves.find(this);
-        if (it != stubEnv().localSaves.end()) {
-            for (const auto& g : it->second) {
-                if (g.titleId == titleId) {
-                    outBytes = g.sizeBytes;
-                    outLastModified = g.lastModified;
-                    return true;
-                }
-            }
-        }
-        outBytes = 0;
-        outLastModified = 0;
-        return false;
-    }
-
-    std::time_t SaveManager::getLocalSaveTimestamp(u64 titleId, const AccountUid&) {
-        auto it = stubEnv().localSaves.find(this);
-        if (it != stubEnv().localSaves.end()) {
-            for (const auto& g : it->second) {
-                if (g.titleId == titleId) return g.lastModified;
-            }
-        }
-        return 0;
-    }
-
-    void SaveManager::setLocalSaveTimestamp(u64, std::time_t) {}
-
-    std::string SaveManager::formatUid(const AccountUid&) {
-        return "1122334455667788";
-    }
-
-    AccountUid SaveManager::parseUid(std::string_view) {
-        AccountUid u{};
-        u.uid[0] = 0x1122334455667788ULL;
-        u.uid[1] = 0x99AABBCCDDEEFF00ULL;
-        return u;
-    }
-
-} // namespace Storage
-
-namespace Core {
-
-    SyncEngine::SyncEngine(Network::DriveClient& client, Storage::SaveManager& saveManager, StateMachine& stateMachine)
-        : m_client(client),
-          m_saveManager(saveManager),
-          m_stateMachine(stateMachine),
-          m_manifest(""),
-          m_isRunning(false),
-          m_cancelRequested(false),
-          m_progress(0.0f),
-          m_activeUid{} {
-        Storage::SaveManager::getActiveAccount(m_activeUid);
-        stubEnv().engineSteps[this] = 0;
-    }
-
-    SyncEngine::~SyncEngine() {
-        stubEnv().engineSteps.erase(this);
-    }
-
-    bool SyncEngine::startFullBackup(bool) {
-        m_stateMachine.setScreen(Screen::OPERATION_PROGRESS);
-        m_isRunning.store(true);
-        m_cancelRequested.store(false);
-        m_progress.store(0.25f);
-        stubEnv().engineSteps[this] = 0;
-        {
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_currentGame = "The Legend of Zelda: Tears of the Kingdom";
-            m_statusDetail = "Compactando e verificando CRC32 do save...";
-            m_summary = OperationSummary{};
-        }
-        return true;
-    }
-
-    bool SyncEngine::startFullRestore() { return startFullBackup(); }
-    bool SyncEngine::startSingleBackup(u64, const std::string&, bool) { return startFullBackup(); }
-    bool SyncEngine::startSingleRestore(const Network::DriveFileInfo&, const std::string&) { return startFullBackup(); }
-    bool SyncEngine::startTestConnection() { return startFullBackup(); }
-
-    void SyncEngine::requestCancel() {
-        m_cancelRequested.store(true);
-    }
-
-    std::string SyncEngine::getCurrentGame() {
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        return m_currentGame;
-    }
-
-    std::string SyncEngine::getStatusDetail() {
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        return m_statusDetail;
-    }
-
-    OperationSummary SyncEngine::getSummary() {
-        std::lock_guard<std::mutex> lock(m_statusMutex);
-        return m_summary;
-    }
-
-    void SyncEngine::poll() {
-        if (!m_isRunning.load()) return;
-        int& step = stubEnv().engineSteps[this];
-        ++step;
-        if (step == 1) {
-            m_progress.store(0.65f);
-        } else {
-            m_isRunning.store(false);
-            m_progress.store(1.0f);
-            std::lock_guard<std::mutex> lock(m_statusMutex);
-            m_summary.finished = true;
-            m_summary.success = true;
-            m_summary.totalProcessed = 5;
-            m_summary.successCount = 3;
-            m_summary.skippedCount = 2;
-            m_summary.failCount = 0;
-            m_summary.logMessages = {"Pasta Switch Saves sincronizada com sucesso."};
-        }
-    }
-
-} // namespace Core
 
 namespace UI {
 
@@ -425,12 +126,10 @@ namespace UI {
     }
 
     const GameMetadata& TextureCache::getGameMetadata(u64 titleId) {
-        auto it = m_cache.find(titleId);
-        if (it != m_cache.end()) return it->second;
+        if (const GameMetadata* cached = m_cache.find(titleId)) return *cached;
         GameMetadata meta{};
         loadControlData(titleId, meta);
-        auto [inserted, _] = m_cache.emplace(titleId, std::move(meta));
-        return inserted->second;
+        return m_cache.insert(titleId, std::move(meta));
     }
 
     std::string TextureCache::getTitleName(u64 titleId) {
@@ -444,29 +143,96 @@ namespace UI {
 // ============================================================================
 namespace {
 
-    struct UiPair {
-        Core::StateMachine smA;
-        Core::StateMachine smB;
-        Network::DriveClient clientA;
-        Network::DriveClient clientB;
-        Storage::SaveManager saveA;
-        Storage::SaveManager saveB;
-        Core::SyncEngine engineA;
-        Core::SyncEngine engineB;
-        Network::Updater updaterA;
-        Network::Updater updaterB;
-        UI::UIManager uiA;
-        UI::UIManager uiB;
+    struct Side {
+        FakeDrive drive;
+        Core::StateMachine sm;
+        Network::DriveClient client;
+        Storage::SaveManager save;
+        Core::SyncEngine engine;
+        Network::Updater updater;
+        UI::UIManager ui;
 
-        UiPair(u32 width, u32 height)
-            : engineA(clientA, saveA, smA),
-              engineB(clientB, saveB, smB),
-              updaterA("sdmc:/switch/gdrive-sync/gdrive-sync.nro", "0.3.0"),
-              updaterB("sdmc:/switch/gdrive-sync/gdrive-sync.nro", "0.3.0"),
-              uiA(smA, engineA, clientA, saveA, updaterA),
-              uiB(smB, engineB, clientB, saveB, updaterB) {
-            REQUIRE(uiA.init());
-            REQUIRE(uiB.init());
+        Side()
+            : client(std::make_unique<FakeDriveTransport>(drive)),
+              engine(client, save, sm),
+              updater("sdmc:/switch/gdrive-sync/gdrive-sync.nro", "0.3.0"),
+              ui(sm, engine, client, save, updater) {
+            REQUIRE(ui.init());
+        }
+
+        ~Side() { drive.hold = false; }
+
+        // Nuvem: igual, mais nova, mais antiga, só na nuvem e o bastante para a barra de rolagem
+        void fillCloud() {
+            const std::string root = drive.folder("Switch Saves");
+            const std::string owner = Storage::formatUid(activeUid());
+            auto put = [&](u64 tid, const std::string& data, long long when) {
+                cloudSave(drive, Network::DriveClient::rootFileName(tid, owner), root, {{"p.sav", data}}).modified = when;
+            };
+            put(kLocalGames[0], "OUTRO", 1760007200);
+            put(kLocalGames[1], "OUTRO", 1760005400);
+            put(kLocalGames[2], "LOCAL", 1760001200);
+            put(kLocalGames[3], "OUTRO", 1760000300);
+            put(kLocalGames[4], "OUTRO", 1760000600);
+            put(0x01009B90006DC000ULL, "NOVO", 1760009000);
+        }
+
+        void touch(int x, int y) { ui.handleTouch(UI::TouchEvent{true, x, y}); }
+        // Percorre o rodapé até a condição ocorrer: não depende da posição exata dos botões
+        template <typename Fn>
+        bool tapFooterUntil(Fn&& done) {
+            const int w = static_cast<int>(ui.getDisplayWidth());
+            const int y = static_cast<int>(ui.getDisplayHeight()) - ui.getDisplay().s(28);
+            for (int x = w - 5; x > w / 3; x -= 20) {
+                touch(x, y);
+                if (done()) return true;
+            }
+            return false;
+        }
+        void waitRestoreList() {
+            for (int i = 0; i < 5000; ++i) {
+                ui.update(); // Recomeça uma consulta que ficou pendente
+                if (!ui.getScreenRestore().isLoading()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            REQUIRE_FALSE(ui.getScreenRestore().isLoading());
+        }
+        void waitEngine() {
+            for (int i = 0; i < 20000 && engine.isRunning(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ui.update();
+            REQUIRE_FALSE(engine.isRunning());
+        }
+        void openRestore() {
+            ui.getScreenRestore().refreshAsync();
+            sm.setScreen(Core::Screen::RESTORE_SELECT);
+            waitRestoreList();
+            ui.render();
+        }
+    };
+
+    struct ConsoleSaves {
+        FakeSaveFs fs{"tests_tmp_ui"};
+        ConsoleSaves() {
+            writeConfig();
+            std::time_t t = 1760003600;
+            for (u64 tid : kLocalGames) fs.add(mine(tid), {{"p.sav", "LOCAL"}}, t -= 600);
+        }
+    };
+
+    struct UiPair {
+        ConsoleSaves saves;
+        Side a;
+        Side b;
+        Core::StateMachine& smA = a.sm;
+        Core::StateMachine& smB = b.sm;
+        Core::SyncEngine& engineA = a.engine;
+        Core::SyncEngine& engineB = b.engine;
+        UI::UIManager& uiA = a.ui;
+        UI::UIManager& uiB = b.ui;
+
+        UiPair(u32 width, u32 height) {
+            a.fillCloud();
+            b.fillCloud();
             uiA.getDisplay().setResolution(width, height);
             uiB.getDisplay().setResolution(width, height);
             uiA.getDisplay().setStaticCacheEnabled(false);
@@ -474,9 +240,14 @@ namespace {
             uiB.getDisplay().resetStaticCacheStats();
         }
 
+        void hold(bool on) {
+            a.drive.hold = on;
+            b.drive.hold = on;
+        }
+
         void setUpdateProgress(const Network::UpdateProgress& prog) {
-            stubEnv().updaterStates[&updaterA] = prog;
-            stubEnv().updaterStates[&updaterB] = prog;
+            updaterStates()[&a.updater] = prog;
+            updaterStates()[&b.updater] = prog;
         }
 
         void renderBothAndAssertEqual(const char* label = "") {
@@ -521,16 +292,8 @@ namespace {
         }
 
         void waitRestoreReady() {
-            for (int iter = 0; iter < 500; ++iter) {
-                uiA.getScreenRestore().poll();
-                uiB.getScreenRestore().poll();
-                if (!uiA.getScreenRestore().isLoading() && !uiB.getScreenRestore().isLoading()) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            REQUIRE_FALSE(uiA.getScreenRestore().isLoading());
-            REQUIRE_FALSE(uiB.getScreenRestore().isLoading());
+            a.waitRestoreList();
+            b.waitRestoreList();
         }
     };
 
@@ -573,7 +336,8 @@ namespace {
             pair.renderBothAndAssertEqual();
         }
         REQUIRE(dispB.getStaticCacheHits() >= 4ULL);
-        // Clica no botão "Testar Conexão" (primeira ação)
+        // Clica no botão "Testar Conexão" (primeira ação) com o servidor sem responder
+        pair.hold(true);
         int settingsBtnY = dispA.s(82 + 222 + 16 + 20);
         pair.touchBoth(dispA.s(120), settingsBtnY);
         pair.renderBothAndAssertEqual();
@@ -583,16 +347,16 @@ namespace {
         for (int f = 0; f < 3; ++f) {
             pair.renderBothAndAssertEqual();
         }
-        // poll 1 -> progresso sobe para 0.65f (ainda cache hit!)
-        pair.engineA.poll();
-        pair.engineB.poll();
+        REQUIRE(pair.engineA.isRunning());
         for (int f = 0; f < 3; ++f) {
             pair.renderBothAndAssertEqual();
         }
         REQUIRE(dispB.getStaticCacheHits() >= 4ULL);
-        // poll 2 -> finaliza mostrando resumo (inclui skippedCount = 2)
-        pair.engineA.poll();
-        pair.engineB.poll();
+        // Servidor responde: resumo final
+        pair.hold(false);
+        pair.a.waitEngine();
+        pair.b.waitEngine();
+        REQUIRE(pair.engineA.getSummary().success);
         for (int f = 0; f < 3; ++f) {
             pair.renderBothAndAssertEqual();
         }
@@ -626,14 +390,14 @@ namespace {
         }
         REQUIRE(dispB.getStaticCacheHits() >= 4ULL);
 
-        // Abre e fecha modal de confirmação de conflito divergente
-        pair.uiA.getScreenRestore().openConflictConfirm();
-        pair.uiB.getScreenRestore().openConflictConfirm();
+        // Abre e fecha a confirmação de restauração
+        pair.uiA.getScreenRestore().requestSelected();
+        pair.uiB.getScreenRestore().requestSelected();
         for (int f = 0; f < 3; ++f) {
             pair.renderBothAndAssertEqual();
         }
-        pair.uiA.getScreenRestore().closeConflictConfirm();
-        pair.uiB.getScreenRestore().closeConflictConfirm();
+        pair.uiA.getScreenRestore().closeConfirm();
+        pair.uiB.getScreenRestore().closeConfirm();
         for (int f = 0; f < 3; ++f) {
             pair.renderBothAndAssertEqual();
         }
@@ -708,4 +472,313 @@ TEST_CASE("Static UI layer cache is pixel-equivalent in 720p handheld", "[ui][ca
 
 TEST_CASE("Static UI layer cache is pixel-equivalent in 1080p docked", "[ui][cache][1080p]") {
     runFullMatrixForResolution(1920U, 1080U);
+}
+
+// ============================================================================
+// Fluxos por toque: o mesmo caminho de confirmação atende toque e botões
+// ============================================================================
+namespace {
+
+    void tapConfirm(Side& s, bool accept) {
+        auto& d = s.ui.getDisplay();
+        const int right = (static_cast<int>(d.getWidth()) + d.s(680)) / 2 - d.s(30);
+        const int y = (static_cast<int>(d.getHeight()) + d.s(310)) / 2 - d.s(76) + d.s(23);
+        s.touch(accept ? right - d.s(100) : right - d.s(210 + 16 + 90), y);
+    }
+
+    void tapCard(Side& s, int row) {
+        auto& d = s.ui.getDisplay();
+        s.touch(d.s(300), d.s(82 + 49 + row * 110));
+    }
+
+} // namespace
+
+TEST_CASE("Restauracao individual sempre pede confirmacao, em qualquer estado", "[ui][restore]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    s.openRestore();
+    for (int row = 0; row < 5; ++row) {
+        tapCard(s, row);
+        if (s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::NONE) tapCard(s, row);
+        REQUIRE(s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::SELECTED);
+        REQUIRE_FALSE(s.engine.isRunning());
+        s.ui.render();
+        tapConfirm(s, false);
+        REQUIRE(s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::NONE);
+        REQUIRE(s.sm.getScreen() == Core::Screen::RESTORE_SELECT);
+    }
+    REQUIRE(s.drive.requests("alt=media") == 0U);
+
+    // Primeira linha: a mais recente da nuvem, que não existe no console
+    tapCard(s, 0);
+    tapCard(s, 0);
+    s.ui.render();
+    tapConfirm(s, true);
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().successCount == 1);
+    REQUIRE(saves.fs.content(mine(0x01009B90006DC000ULL), "p.sav") == "NOVO");
+}
+
+TEST_CASE("Restaurar Todos pede confirmacao antes de comecar", "[ui][restore]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    s.openRestore();
+    REQUIRE(s.tapFooterUntil([&]() { return s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::SELECTED; }));
+    s.ui.getScreenRestore().closeConfirm();
+    bool all = false;
+    const int y = static_cast<int>(s.ui.getDisplayHeight()) - s.ui.getDisplay().s(28);
+    for (int x = static_cast<int>(s.ui.getDisplayWidth()) - 5; x > 300 && !all; x -= 20) {
+        s.touch(x, y);
+        all = s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::ALL;
+        if (!all) s.ui.getScreenRestore().closeConfirm();
+    }
+    REQUIRE(all);
+    REQUIRE_FALSE(s.engine.isRunning());
+    s.ui.render();
+    tapConfirm(s, true);
+    s.waitEngine();
+    // Só o jogo ausente é criado; saves diferentes sem referência ficam como estão
+    const auto sum = s.engine.getSummary();
+    REQUIRE(sum.successCount == 1);
+    REQUIRE(sum.skippedCount == 1);
+    REQUIRE(sum.keptCount == 4);
+    for (u64 tid : kLocalGames) REQUIRE(saves.fs.content(mine(tid), "p.sav") == "LOCAL");
+    s.ui.render();
+}
+
+TEST_CASE("Sair da tela ou iniciar operacao interrompe a consulta em andamento", "[ui][restore]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    s.drive.hold = true;
+    s.ui.getScreenRestore().refreshAsync();
+    s.sm.setScreen(Core::Screen::RESTORE_SELECT);
+    s.ui.render();
+    s.ui.getScreenRestore().requestAll(); // Sem lista não há o que confirmar
+    REQUIRE(s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::NONE);
+    const auto t0 = std::chrono::steady_clock::now();
+    s.tapFooterUntil([&]() { return s.sm.getScreen() == Core::Screen::MAIN; });
+    for (int x = 300; x > 0 && s.sm.getScreen() != Core::Screen::MAIN; x -= 10) {
+        s.touch(x, static_cast<int>(s.ui.getDisplayHeight()) - s.ui.getDisplay().s(28));
+    }
+    REQUIRE(s.sm.getScreen() == Core::Screen::MAIN);
+    REQUIRE(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    s.waitRestoreList(); // Termina mesmo com o servidor mudo
+    REQUIRE_FALSE(s.ui.getScreenRestore().hasSelectedCandidate());
+    s.drive.hold = false;
+}
+
+TEST_CASE("Erro ao listar aparece na tela em vez de lista vazia", "[ui][restore]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    s.openRestore();
+    REQUIRE(s.ui.getScreenRestore().hasSelectedCandidate());
+    const uint64_t before = s.ui.getScreenRestore().getStaticStateKey();
+    s.drive.fault = [](const Network::HttpRequest&) { return 500; };
+    s.openRestore();
+    REQUIRE_FALSE(s.ui.getScreenRestore().hasSelectedCandidate());
+    REQUIRE(s.ui.getScreenRestore().getErrorMessage().find("HTTP 500") != std::string::npos);
+    REQUIRE(s.ui.getScreenRestore().getStaticStateKey() != before);
+}
+
+TEST_CASE("Envio bloqueado por queda de tamanho pode ser liberado em dois toques", "[ui][force]") {
+    ConsoleSaves saves;
+    saves.fs.play(mine(kLocalGames[0]), "p.sav", std::string(5000, 'x'), 1760003600);
+    Side s;
+    REQUIRE(s.engine.startBackup({mine(kLocalGames[0])}));
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().successCount == 1);
+    saves.fs.play(mine(kLocalGames[0]), "p.sav", "x", 1760003700);
+    REQUIRE(s.engine.startBackup({mine(kLocalGames[0])}));
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().sizeDropBlocked.size() == 1U);
+    s.ui.render();
+
+    auto& d = s.ui.getDisplay();
+    const int x = static_cast<int>(d.getWidth()) / 2 - d.s(250);
+    const int y = (static_cast<int>(d.getHeight()) + d.s(410)) / 2 - d.s(28);
+    const size_t sent = s.drive.uploadedBytes;
+    s.touch(x, y);
+    REQUIRE_FALSE(s.engine.isRunning());
+    REQUIRE(s.sm.getScreen() == Core::Screen::OPERATION_PROGRESS);
+    s.ui.render();
+    s.touch(x, y);
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().successCount == 1);
+    REQUIRE(s.drive.uploadedBytes > sent);
+    s.touch(x, y); // Sem bloqueio pendente, o toque apenas fecha
+    REQUIRE(s.sm.getScreen() == Core::Screen::MAIN);
+}
+
+TEST_CASE("Login Google nao trava a tela com o servidor mudo", "[ui][oauth]") {
+    ConsoleSaves saves;
+    Side s;
+    s.drive.hold = true;
+    s.sm.setScreen(Core::Screen::SETTINGS);
+    s.ui.render();
+    auto& d = s.ui.getDisplay();
+    const auto t0 = std::chrono::steady_clock::now();
+    s.touch(d.s(120), d.s(82 + 222 + 16 + 74 + 12 + 20));
+    s.ui.update();
+    REQUIRE(s.sm.getScreen() == Core::Screen::OAUTH_MODAL);
+    s.touch(2, 2); // Fora da janela: cancela
+    s.ui.update();
+    REQUIRE(s.sm.getScreen() == Core::Screen::MAIN);
+    REQUIRE(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+}
+
+// ============================================================================
+// Versões antigas: histórico do Drive e backups do cartão SD
+// ============================================================================
+namespace {
+    constexpr u64 kVersioned = kLocalGames[2]; // Primeiro da lista de jogos
+
+    // Três versões na nuvem e uma cópia no cartão SD do primeiro jogo
+    void makeVersions(Side& s, ConsoleSaves& saves) {
+        const auto key = mine(kVersioned);
+        std::time_t t = 1780000000;
+        for (const char* v : {"V1", "V2", "V3"}) {
+            saves.fs.play(key, "p.sav", v, t);
+            Utils::TimeUtil::fixedNowRef() = t += 1000;
+            REQUIRE(s.engine.startBackup({key}));
+            s.waitEngine();
+            REQUIRE(s.engine.getSummary().successCount == 1);
+        }
+        saves.fs.play(key, "p.sav", "SO_LOCAL", t);
+        Utils::TimeUtil::fixedNowRef() = t += 1000;
+        std::vector<Network::DriveFileInfo> list;
+        REQUIRE(s.client.listDriveSaves(list));
+        REQUIRE(s.engine.startSingleRestore(key, list[0]));
+        s.waitEngine();
+        REQUIRE(saves.fs.content(key, "p.sav") == "V3");
+        Utils::TimeUtil::fixedNowRef() = 0;
+    }
+
+    void openVersions(Side& s) {
+        s.ui.getScreenSelect().refreshGames();
+        s.sm.setScreen(Core::Screen::GAME_SELECT);
+        s.ui.render();
+        const u64 tid = kVersioned;
+        for (int row = 0; row < 5 && s.ui.getScreenSelect().getSelectedTitleId() != tid; ++row) {
+            s.touch(s.ui.getDisplay().s(300), s.ui.getDisplay().s(82 + 47 + row * 106));
+            if (s.sm.getScreen() != Core::Screen::GAME_SELECT) break;
+        }
+        REQUIRE(s.ui.getScreenSelect().getSelectedTitleId() == tid);
+        const auto open = [&]() { return s.sm.getScreen() == Core::Screen::RESTORE_SELECT || s.engine.isRunning(); };
+        const int y = static_cast<int>(s.ui.getDisplayHeight()) - s.ui.getDisplay().s(28);
+        for (int x = static_cast<int>(s.ui.getDisplayWidth()) - s.ui.getDisplay().s(220); x > 300 && !open(); x -= 20) s.touch(x, y);
+        REQUIRE(s.sm.getScreen() == Core::Screen::RESTORE_SELECT);
+        REQUIRE(s.ui.getScreenRestore().getMode() == UI::RestoreMode::VERSIONS);
+        s.waitRestoreList();
+        s.ui.render();
+    }
+} // namespace
+
+TEST_CASE("Versoes - lista nuvem e cartao SD e restaura cada uma", "[ui][versions]") {
+    ConsoleSaves saves;
+    Side s;
+    const auto key = mine(kVersioned);
+    makeVersions(s, saves);
+    Storage::ManifestEntry before;
+    REQUIRE(s.save.manifest().getEntry(Storage::ownerTag(key), key.titleId, before));
+
+    openVersions(s);
+    // Da mais nova para a mais antiga: cartão SD, V3 (igual ao console), V2, V1
+    auto candidateAt = [&](int row) {
+        if (row > 0) { tapCard(s, row); s.ui.getScreenRestore().closeConfirm(); }
+        return s.ui.getScreenRestore().getSelectedCandidate();
+    };
+    REQUIRE_FALSE(candidateAt(0).localPath.empty());
+    REQUIRE(candidateAt(1).conflictStatus == Core::SyncConflictStatus::IN_SYNC);
+    REQUIRE(candidateAt(2).localPath.empty());
+    REQUIRE(candidateAt(3).localPath.empty());
+
+    // V1, pelo histórico do Drive
+    s.ui.getScreenRestore().requestAll(); // "Todos" não existe aqui
+    REQUIRE(s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::NONE);
+    tapCard(s, 3);
+    REQUIRE(s.ui.getScreenRestore().getConfirm() == UI::RestoreConfirm::SELECTED);
+    s.ui.render();
+    tapConfirm(s, true);
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().successCount == 1);
+    REQUIRE(saves.fs.content(key, "p.sav") == "V1");
+    // Versão antiga não vira referência: "Restaurar Todos" não passa a tratá-la como já salva
+    Storage::ManifestEntry after;
+    REQUIRE(s.save.manifest().getEntry(Storage::ownerTag(key), key.titleId, after));
+    REQUIRE(after.lastSyncedCrc32 == before.lastSyncedCrc32);
+}
+
+TEST_CASE("Versoes - backup do cartao SD funciona sem internet", "[ui][versions]") {
+    ConsoleSaves saves;
+    Side s;
+    const auto key = mine(kVersioned);
+    makeVersions(s, saves);
+    s.drive.fault = [](const Network::HttpRequest&) { return -1; };
+    openVersions(s);
+    REQUIRE(s.ui.getScreenRestore().hasSelectedCandidate());
+    REQUIRE_FALSE(s.ui.getScreenRestore().getErrorMessage().empty());
+    REQUIRE_FALSE(s.ui.getScreenRestore().getSelectedCandidate().localPath.empty());
+    tapCard(s, 0);
+    s.ui.render();
+    tapConfirm(s, true);
+    s.waitEngine();
+    REQUIRE(s.engine.getSummary().successCount == 1);
+    REQUIRE(saves.fs.content(key, "p.sav") == "SO_LOCAL");
+    // A própria troca guardou o que estava antes
+    REQUIRE(Storage::SaveManager::listLocalBackups(key).size() == 2U);
+}
+
+TEST_CASE("Versoes - trocar de lista no meio da consulta nao mistura resultados", "[ui][versions]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    s.drive.hold = true;
+    s.ui.getScreenRestore().showCloud();
+    s.sm.setScreen(Core::Screen::RESTORE_SELECT);
+    s.ui.getScreenRestore().showVersions(mine(kLocalGames[0]), Storage::ownerTag(mine(kLocalGames[0])));
+    s.drive.hold = false;
+    s.waitRestoreList();
+    REQUIRE(s.ui.getScreenRestore().getMode() == UI::RestoreMode::VERSIONS);
+    REQUIRE_FALSE(s.ui.getScreenRestore().hasSelectedCandidate()); // Este jogo ainda não tem versões
+    s.ui.render();
+    s.ui.getScreenRestore().showCloud(kLocalGames[2]);
+    s.waitRestoreList();
+    REQUIRE(s.ui.getScreenRestore().getSelectedCandidate().key.titleId == kLocalGames[2]);
+}
+
+TEST_CASE("Consulta cancelada no meio nao publica lista parcial", "[ui][restore]") {
+    ConsoleSaves saves;
+    Side s;
+    s.fillCloud();
+    auto& screen = s.ui.getScreenRestore();
+    int mounts = 0;
+    // O usuário sai quando metade dos saves já foi comparada
+    saves.fs.onMount = [&]() { if (++mounts == 3) screen.cancelFetch(); };
+    screen.showCloud();
+    for (int i = 0; i < 5000 && screen.isLoading(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    saves.fs.onMount = nullptr;
+    REQUIRE(mounts >= 3);
+    REQUIRE_FALSE(screen.hasSelectedCandidate());
+}
+
+TEST_CASE("Backups locais - identifica dono, arquivos antigos e ignora o resto", "[storage][versions]") {
+    ConsoleSaves saves;
+    const auto key = mine(kLocalGames[0]);
+    const std::string dir = Utils::AppPaths::backups() + "/";
+    const std::string tid = "0100F2C0115B6000";
+    writeFile(dir + tid + "_" + Storage::ownerTag(key) + "_before_restore_1780000500.zip", "x");
+    writeFile(dir + tid + "_before_restore_1780000100.zip", "x");
+    writeFile(dir + tid + "_" + Storage::formatUid(uid(0xB)) + "_before_restore_1780000900.zip", "x");
+    writeFile(dir + tid + "_" + Storage::formatUid(uid(0x1234567812345678ULL)) + "_before_restore_1780000900.zip", "x");
+    writeFile(dir + "0100000000010000_before_restore_1780000900.zip", "x");
+    writeFile(dir + tid + "_before_restore_1780000200.zip.tmp", "x");
+    const auto list = Storage::SaveManager::listLocalBackups(key);
+    REQUIRE(list.size() == 2U);
+    REQUIRE(list[0].createdAt == 1780000500);
+    REQUIRE(list[0].ownerKnown);
+    REQUIRE_FALSE(list[1].ownerKnown);
 }

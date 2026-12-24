@@ -1,6 +1,7 @@
 #pragma once
 #include "../common.hpp"
 #include "../network/drive_client.hpp"
+#include "../storage/save_fs.hpp"
 #include "../storage/sync_manifest.hpp"
 #include <ctime>
 #include <string>
@@ -65,19 +66,45 @@ namespace Core {
 
     SyncConflictStatus evaluateConflictStatus(const SyncStateInput& in) noexcept;
 
-    bool shouldSkipUnchangedBackup(
-        bool hasLocalCrc,
-        u32 localCrc,
-        bool hasManifestEntry,
-        const Storage::ManifestEntry& manifest,
-        bool remoteRootExists
-    ) noexcept;
+    // "Restaurar Todos" só sobrescreve quando o conteúdo local é exatamente o do último sync
+    // (portanto já está na nuvem) ou quando não há nada a perder. Datas não participam da decisão.
+    enum class BulkRestoreDecision {
+        RESTORE,
+        IN_SYNC,
+        KEEP_LOCAL,
+        UNREADABLE
+    };
 
-    std::vector<std::string> selectSnapshotsToDelete(
-        const std::vector<Network::DriveSnapshotVersion>& snapshots,
-        int maxSnapshots,
-        std::string_view protectedRootFileId = "",
-        std::string_view newlyCreatedSnapshotId = ""
+    struct BulkRestoreInput {
+        bool localExists = false;
+        bool localEmpty = false;
+        bool hasLocalCrc = false;
+        u32 localCrc = 0;
+        bool hasRemoteCrc = false;
+        u32 remoteCrc = 0;
+        bool hasLastSyncedCrc = false;
+        u32 lastSyncedCrc = 0;
+    };
+
+    BulkRestoreDecision decideBulkRestore(const BulkRestoreInput& in) noexcept;
+
+    enum class RestoreSource {
+        OWN,          // Do perfil ativo ou do próprio console
+        LEGACY,       // save_<TID>.zip, sem identificação do perfil
+        OTHER_PROFILE // Perfil diferente (inclusive o mesmo usuário em outro console)
+    };
+
+    struct RestoreTarget {
+        Network::DriveFileInfo file;
+        Storage::SaveKey key; // Onde o arquivo seria restaurado
+        RestoreSource source = RestoreSource::OWN;
+    };
+
+    // Relaciona os arquivos do Drive ao perfil ativo: um por save, o mais recente.
+    // Arquivos antigos ou de outros perfis só aparecem se o perfil ainda não tem o seu.
+    std::vector<RestoreTarget> selectRestoreTargets(
+        const std::vector<Network::DriveFileInfo>& files,
+        const AccountUid& activeUid
     );
 
     enum class RetentionAction {
@@ -90,7 +117,6 @@ namespace Core {
         int keepWeeklyCount = 8;
         bool dryRun = false;
         bool uploadSucceeded = true;
-        bool useTrashInsteadOfDelete = true;
     };
 
     struct RetentionDecision {

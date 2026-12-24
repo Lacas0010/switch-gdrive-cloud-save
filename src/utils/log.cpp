@@ -1,27 +1,20 @@
 #include "log.hpp"
+#include "app_paths.hpp"
 #include "title_resolver.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
-
-#if defined(_WIN32)
-#include <direct.h>
-#define MKDIR_P(p) _mkdir(p)
-#else
 #include <sys/stat.h>
-#define MKDIR_P(p) mkdir(p, 0777)
-#endif
 
 namespace Utils {
 
     static std::mutex s_logMutex;
-    static constexpr const char* LOG_PATH = "sdmc:/config/gdrive-sync/sync.log";
-    static constexpr const char* RESTORE_LOG_PATH = "sdmc:/config/gdrive-sync/restore.log";
+    static constexpr const char* SYNC_LOG_NAME = "sync.log";
+    static constexpr const char* RESTORE_LOG_NAME = "restore.log";
 
     void Logger::init() {
-        MKDIR_P("sdmc:/config");
-        MKDIR_P("sdmc:/config/gdrive-sync");
+        AppPaths::ensure();
     }
 
     static std::string sanitizeLogText(std::string_view sv) {
@@ -39,12 +32,23 @@ namespace Utils {
         return clean;
     }
 
-    static void writeLogEntry(const char* filePath, std::string_view tag, uint64_t titleId, std::string_view message) {
+    // Cada log ocupa no máximo o dobro do limite: o atual e um ".old"
+    static void rotateIfLarge(const std::string& path) {
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || st.st_size < Logger::kMaxLogBytes) return;
+        const std::string old = path + ".old";
+        std::remove(old.c_str());
+        std::rename(path.c_str(), old.c_str());
+    }
+
+    static void writeLogEntry(const char* fileName, std::string_view tag, uint64_t titleId, std::string_view message) {
         std::string safeTag = sanitizeLogText(tag);
         std::string safeMsg = sanitizeLogText(message);
 
         std::lock_guard<std::mutex> lock(s_logMutex);
-        FILE* fp = std::fopen(filePath, "a");
+        const std::string path = AppPaths::file(fileName);
+        rotateIfLarge(path);
+        FILE* fp = std::fopen(path.c_str(), "a");
         if (!fp) return;
 
         std::time_t now = std::time(nullptr);
@@ -93,15 +97,15 @@ namespace Utils {
     }
 
     void Logger::log(std::string_view tag, std::string_view message) {
-        writeLogEntry(LOG_PATH, tag, 0, message);
+        writeLogEntry(SYNC_LOG_NAME, tag, 0, message);
     }
 
     void Logger::logSync(uint64_t titleId, std::string_view message) {
-        writeLogEntry(LOG_PATH, "SYNC", titleId, message);
+        writeLogEntry(SYNC_LOG_NAME, "SYNC", titleId, message);
     }
 
     void Logger::logRestore(uint64_t titleId, std::string_view message) {
-        writeLogEntry(RESTORE_LOG_PATH, "RESTORE", titleId, message);
+        writeLogEntry(RESTORE_LOG_NAME, "RESTORE", titleId, message);
     }
 
 } // namespace Utils

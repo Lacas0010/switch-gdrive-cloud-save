@@ -298,15 +298,11 @@ namespace UI {
     }
 
     const GameMetadata& TextureCache::getGameMetadata(u64 titleId) {
-        auto it = m_cache.find(titleId);
-        if (it != m_cache.end()) {
-            return it->second;
-        }
+        if (const GameMetadata* cached = m_cache.find(titleId)) return *cached;
 
         GameMetadata meta;
         loadControlData(titleId, meta);
-        auto insertRes = m_cache.emplace(titleId, std::move(meta));
-        return insertRes.first->second;
+        return m_cache.insert(titleId, std::move(meta));
     }
 
     std::string TextureCache::getTitleName(u64 titleId) {
